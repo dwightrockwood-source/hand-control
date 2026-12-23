@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Whack-A-Mole — Body Tracked</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#0e1a10;
+    font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  #game { position:fixed; inset:0; display:block; }
+  #video { display:none; }
+  .overlay {
+    position:fixed; inset:0; z-index:10; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:16px; text-align:center;
+    background:rgba(8,16,9,0.93); color:#f0ffe8;
+  }
+  .overlay h1 { margin:0; font-size:50px; color:#8ee05f; letter-spacing:2px;
+    text-shadow:0 3px 0 #2d5a12, 0 6px 20px rgba(0,0,0,0.8); }
+  .overlay p { margin:0; max-width:560px; font-size:16px; line-height:1.6; color:#c9e8bb; }
+  .overlay .btnrow { display:flex; gap:18px; }
+  .overlay button {
+    font-size:22px; padding:16px 40px; border-radius:14px; border:3px solid #8ee05f;
+    background:rgba(142,224,95,0.14); color:#f0ffe8; cursor:pointer; font-family:inherit; font-weight:700;
+  }
+  .overlay button:hover { background:rgba(142,224,95,0.32); }
+  .overlay .err { color:#ff9d9d; white-space:pre-wrap; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<video id="video" autoplay playsinline muted></video>
+
+<div class="overlay" id="menu">
+  <h1>🔨 WHACK-A-MOLE</h1>
+  <p><b>You are in the game!</b> Stand back so the camera sees your whole body.
+     Moles pop out of holes all around you — <b>touch them with your hand orb</b> and they're whacked.
+     🥇 Gold moles = +3 · 💨 Swift moles = +2 · 💣 Bomb moles = DON'T TOUCH (−2) · 60 seconds on the clock.</p>
+  <p>For 2 players stand side by side — left player is <b style="color:#59b7ff">BLUE</b>,
+     right player is <b style="color:#ff6d87">RED</b>.</p>
+  <div class="btnrow">
+    <button id="btn1p">👤 1 PLAYER</button>
+    <button id="btn2p">👥 2 PLAYERS</button>
+  </div>
+  <p class="err" id="menuErr"></p>
+</div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "/vendor/handtrack.js";
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const video = document.getElementById('video');
+const menu = document.getElementById('menu');
+const menuErr = document.getElementById('menuErr');
+
+let W = 0, H = 0, S = 1;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  S = Math.min(W, H) / 800;
+}
+window.addEventListener('resize', resize);
+resize();
+
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+const lerp = (a,b,t) => a + (b-a)*t;
+const rand = (a,b) => a + Math.random()*(b-a);
+
+// ================= audio =================
+let actx = null;
+function initAudio(){ if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)(); }
+function tone(type, f0, f1, dur, vol, delay=0) {
+  if (!actx) return;
+  const t = actx.currentTime + delay;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type; o.frequency.setValueAtTime(f0, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30,f1), t+dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t+dur);
+  o.connect(g).connect(actx.destination); o.start(t); o.stop(t+dur+0.02);
+}
+function noise(dur, cutoff, vol) {
+  if (!actx) return;
+  const t = actx.currentTime;
+  const buf = actx.createBuffer(1, actx.sampleRate*dur, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i=0;i<d.length;i++) d[i] = (Math.random()*2-1)*(1-i/d.length);
+  const s = actx.createBufferSource(); s.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type='lowpass'; f.frequency.value = cutoff;
+  const g = actx.createGain(); g.gain.value = vol;
+  s.connect(f).connect(g).connect(actx.destination); s.start(t);
+}
+const sfx = {
+  pop:   () => tone('sine', 260, 620, 0.1, 0.1),
+  thunk: () => { noise(0.1, 600, 0.3); tone('sine', 170, 70, 0.12, 0.25); },
+  ding:  () => { tone('sine', 800, 1300, 0.14, 0.14); tone('sine', 1200, 1800, 0.18, 0.1, 0.08); },
+  buzz:  () => { tone('square', 130, 70, 0.35, 0.2); noise(0.25, 300, 0.2); },
+  beep:  () => tone('sine', 880, 880, 0.12, 0.15),
+  go:    () => { tone('sine', 660, 660, 0.12, 0.15); tone('sine', 990, 990, 0.3, 0.15, 0.12); },
+  buzzer:() => { tone('sawtooth', 240, 170, 0.9, 0.25); noise(0.5, 500, 0.15); },
+  tick:  () => tone('sine', 1300, 1300, 0.05, 0.1),
+};
+
+// ================= game constants =================
+const ROUND = 60;
+// 1P: a ring of holes AROUND you — the middle is yours to stand in
+const HOLES_1P = [
+  [0.10, 0.24], [0.50, 0.13], [0.90, 0.24],
+  [0.06, 0.52], [0.94, 0.52],
+  [0.08, 0.82], [0.30, 0.90], [0.70, 0.90], [0.92, 0.82],
+];
+// 2P: two halves, a ring around EACH player (first 8 = left half, last 8 = right half)
+const HOLES_2P = [
+  [0.06, 0.22], [0.25, 0.13], [0.41, 0.25],
+  [0.05, 0.55], [0.40, 0.58],
+  [0.08, 0.85], [0.25, 0.92], [0.40, 0.86],
+  [0.59, 0.25], [0.75, 0.13], [0.94, 0.22],
+  [0.60, 0.58], [0.95, 0.55],
+  [0.60, 0.86], [0.75, 0.92], [0.92, 0.85],
+];
+const holes = () => mode === 2 ? HOLES_2P : HOLES_1P;
+const PCOL = ['#59b7ff', '#ff6d87'];
+const PRGB = [[89, 183, 255], [255, 109, 135]];
+const PNAME = ['P1', 'P2'];
+const MOLE_R = () => 52 * S;
+
+// ================= state =================
+let state = 'menu'; // menu | countdown | play | results
+let mode = 1;       // 1 or 2 players
+let simTime = 0, tick = 0;
+let cdT = 0, cdPrev = -1;
+let timeLeft = ROUND, lastTick = -1;
+let scores = [0, 0];
+let best = +(localStorage.getItem('wackBest') || 0);
+let newBest = false;
+let moles = [], parts = [], texts = [], confetti = [];
+let spawnT = 0.6;
+let holdReplay = 0, holdMode = 0;
+let autoSpawn = true;
+let combos = [{ t: -9, n: 0 }, { t: -9, n: 0 }];
+let hurryShown = false;
+
+function startCountdown() {
+  scores = [0, 0]; moles = []; texts = []; confetti = []; newBest = false;
+  timeLeft = ROUND; spawnT = 0.6; holdReplay = 0; holdMode = 0;
+  combos = [{ t: -9, n: 0 }, { t: -9, n: 0 }]; hurryShown = false;
+  cdT = 3.6; cdPrev = -1;
+  state = 'countdown';
+}
+
+function endRound() {
+  state = 'results';
+  sfx.buzzer();
+  for (const m of moles) if (m.phase === 'rising' || m.phase === 'up') { m.phase = 'hiding'; m.t = 0; }
+  if (mode === 1 && scores[0] > best) { best = scores[0]; newBest = true; localStorage.setItem('wackBest', best); }
+  if (mode === 2 || newBest) spawnConfetti();
+}
+
+function spawnConfetti() {
+  for (let i = 0; i < 130; i++) {
+    confetti.push({ x: Math.random()*W, y: -rand(0, H*0.4), vy: rand(90, 220)*S,
+                    sway: rand(0, Math.PI*2), c: ['#ffd23d','#59b7ff','#ff6d87','#8ee05f','#c77bd9'][i%5],
+                    sz: rand(5, 10)*S, life: 6 });
+  }
+}
+
+// ================= moles =================
+function freeHoles() {
+  return holes().map((_, i) => i).filter(i => !moles.some(m => m.hole === i));
+}
+
+function spawnMole(holeIdx, kind) {
+  let free = freeHoles();
+  if (!free.length) return;
+  // 2P: keep both halves busy — spawn on the side with fewer live moles
+  if (mode === 2 && holeIdx === undefined) {
+    const half = holes().length / 2;
+    const liveL = moles.filter(m => m.phase !== 'squished' && m.hole < half).length;
+    const liveR = moles.filter(m => m.phase !== 'squished' && m.hole >= half).length;
+    const preferred = free.filter(i => liveL <= liveR ? i < half : i >= half);
+    if (preferred.length) free = preferred;
+  }
+  const hole = holeIdx !== undefined && free.includes(holeIdx) ? holeIdx : free[Math.floor(Math.random()*free.length)];
+  const elapsed = ROUND - timeLeft;
+  if (!kind) {
+    const roll = Math.random();
+    kind = roll < 0.12 ? 'gold'
+         : (elapsed > 8 && roll < 0.28) ? 'bomb'
+         : (elapsed > 20 && roll < 0.42) ? 'swift'
+         : 'normal';
+  }
+  const hurry = timeLeft < 10;
+  const upDur = clamp(lerp(1.5, 0.8, elapsed/ROUND), 0.7, 1.5) * (hurry ? 0.72 : 1)
+              * (kind === 'gold' ? 0.8 : kind === 'swift' ? 0.5 : 1);
+  moles.push({ hole, kind, phase: 'rising', t: 0, upDur, wig: rand(0, 6), scale: kind === 'swift' ? 0.78 : 1 });
+  sfx.pop();
+}
+
+function easeOutBack(x) { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3*Math.pow(x-1, 3) + c1*Math.pow(x-1, 2); }
+
+function updateMoles(dt) {
+  for (let i = moles.length - 1; i >= 0; i--) {
+    const m = moles[i];
+    m.t += dt;
+    if (m.phase === 'rising' && m.t > 0.22) { m.phase = 'up'; m.t = 0; }
+    else if (m.phase === 'up' && m.t > m.upDur) { m.phase = 'hiding'; m.t = 0; }
+    else if (m.phase === 'hiding' && m.t > 0.18) moles.splice(i, 1);
+    else if (m.phase === 'squished' && m.t > 0.5) moles.splice(i, 1);
+  }
+}
+
+function moleRise(m) {
+  return m.phase === 'rising' ? easeOutBack(m.t / 0.22)   // pops up with a bounce
+       : m.phase === 'up' ? 1
+       : m.phase === 'hiding' ? 1 - m.t / 0.18
+       : 1;
+}
+
+function moleHead(m) {
+  const [hx, hy] = holes()[m.hole];
+  const r = MOLE_R() * (m.scale || 1);
+  return { x: hx * W, y: hy * H - r * 1.15 * moleRise(m), r };
+}
+
+function whack(m, hand) {
+  const head = moleHead(m);
+  const p = mode === 2 ? hand.player : 0;
+  if (m.kind === 'bomb') {
+    scores[p] = Math.max(0, scores[p] - 2);
+    combos[p].n = 0;
+    sfx.buzz();
+    texts.push({ x: head.x, y: head.y - 40*S, str: '💣 -2', c: '#ff8a8a', life: 1.2, big: true });
+    for (let i = 0; i < 22; i++) {
+      const a = rand(0, Math.PI*2), sp = rand(60, 340)*S;
+      parts.push({ x: head.x, y: head.y, vx: Math.cos(a)*sp, vy: Math.sin(a)*sp,
+                   life: 1, decay: rand(1.6, 3), c: ['#888','#ffd54f','#ff9800'][i%3], sz: rand(3,7)*S, kind: 'spark' });
+    }
+  } else {
+    const pts = m.kind === 'gold' ? 3 : m.kind === 'swift' ? 2 : 1;
+    scores[p] += pts;
+    m.kind === 'gold' || m.kind === 'swift' ? sfx.ding() : sfx.thunk();
+    texts.push({ x: head.x, y: head.y - 40*S, str: '+' + pts, c: m.kind === 'gold' ? '#ffd23d' : PCOL[p],
+                 life: 1, big: m.kind !== 'normal' });
+    // combo: chained whacks within 1.5s
+    const cb = combos[p];
+    if (simTime - cb.t < 1.5) cb.n++; else cb.n = 1;
+    cb.t = simTime;
+    if (cb.n >= 3) {
+      scores[p] += 1;
+      sfx.ding();
+      texts.push({ x: head.x, y: head.y - 84*S, str: `🔥 COMBO x${cb.n} +1`, c: '#ff9d3d', life: 1.3, big: true });
+    }
+    for (let i = 0; i < 10; i++) {
+      const a = rand(-Math.PI, 0), sp = rand(50, 260)*S;
+      parts.push({ x: head.x, y: head.y, vx: Math.cos(a)*sp, vy: Math.sin(a)*sp,
+                   life: 1, decay: rand(1.4, 2.4), c: m.kind === 'gold' ? '#ffd23d' : '#ffe9a0', sz: rand(3,6)*S, kind: 'star' });
+    }
+  }
+  m.phase = 'squished'; m.t = 0; m.squishedBy = p;
+}
+
+// ================= body tracking =================
+let posesDraw = [];   // for skeleton/mallets: per pose {player, joints:{}, arms:[[..]]}
+let realHands = [];   // {id, x, y, player, ex, ey}
+let debugHands = [];
+const prevHands = new Map(); // id -> {x, y, t}
+
+function videoMapping() {
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+  const sc = Math.max(W/vw, H/vh);
+  const dw = vw*sc, dh = vh*sc;
+  return { dw, dh, ox: (W - dw)/2, oy: (H - dh)/2 };
+}
+
+function readPoses(lms) {
+  const m = videoMapping();
+  const mx = (nx) => W - (m.ox + nx * m.dw);
+  const my = (ny) => m.oy + ny * m.dh;
+  // sort poses left->right on screen so P1 is the left player
+  const poses = lms.map(lm => ({ lm, noseX: mx(lm[0].x) })).sort((a, b) => a.noseX - b.noseX);
+  posesDraw = [];
+  realHands = [];
+  poses.forEach((p, idx) => {
+    const player = mode === 2 ? Math.min(idx, 1) : 0;
+    const lm = p.lm;
+    const pt = (i) => ({ x: mx(lm[i].x), y: my(lm[i].y), v: lm[i].visibility ?? 1 });
+    posesDraw.push({ player });
+    // orb sits on the HAND: midpoint of the pinky & index knuckles (17/19 left, 18/20 right),
+    // falling back to wrist extended past the elbow if the fingers aren't visible
+    for (const [wrist, elbow, pinky, index] of [[15, 13, 17, 19], [16, 14, 18, 20]]) {
+      const w2 = pt(wrist);
+      if (w2.v < 0.4) continue;
+      const pk = pt(pinky), ix = pt(index);
+      let hx2, hy2;
+      if (pk.v > 0.3 && ix.v > 0.3) {
+        hx2 = (pk.x + ix.x) / 2; hy2 = (pk.y + ix.y) / 2;
+      } else {
+        const e = pt(elbow);
+        hx2 = w2.x + (w2.x - e.x) * 0.35; hy2 = w2.y + (w2.y - e.y) * 0.35;
+      }
+      realHands.push({ id: `${idx}-${wrist}`, x: hx2, y: hy2, player });
+    }
+  });
+}
+
+function allHands() { return realHands.concat(debugHands); }
+
+// ================= update =================
+function update(dt) {
+  tick++; simTime += dt;
+
+  // hand velocities
+  const hands = allHands();
+  for (const h of hands) {
+    const prev = prevHands.get(h.id);
+    if (prev && simTime - prev.t < 0.25 && simTime > prev.t) {
+      h.speed = Math.hypot(h.x - prev.x, h.y - prev.y) / (simTime - prev.t);
+    } else h.speed = 0;
+  }
+
+  if (state === 'countdown') {
+    cdT -= dt;
+    const n = Math.ceil(Math.max(0, cdT - 0.6));
+    if (n !== cdPrev) { cdPrev = n; n > 0 ? sfx.beep() : sfx.go(); }
+    if (cdT <= 0) { state = 'play'; lastTick = -1; }
+  }
+
+  if (state === 'play') {
+    timeLeft -= dt;
+    if (timeLeft <= 0) { timeLeft = 0; endRound(); }
+    const secs = Math.ceil(timeLeft);
+    if (secs <= 5 && secs !== lastTick && secs > 0) { lastTick = secs; sfx.tick(); }
+    if (timeLeft < 10 && !hurryShown) {
+      hurryShown = true;
+      sfx.go();
+      texts.push({ x: W/2, y: H*0.45, str: '⚡ HURRY UP! ⚡', c: '#ff5d5d', life: 2, big: true });
+      spawnMole(); spawnMole();
+    }
+
+    const elapsed = ROUND - timeLeft;
+    spawnT -= dt;
+    const cap = (1 + Math.floor(elapsed / 15)) + (mode === 2 ? 1 : 0);
+    const interval = lerp(1.1, 0.5, elapsed/ROUND) * (timeLeft < 10 ? 0.75 : 1);
+    if (autoSpawn && spawnT <= 0 && moles.filter(m => m.phase !== 'squished').length < Math.min(cap, 4 + (mode === 2 ? 1 : 0))) {
+      spawnT = interval * rand(0.7, 1.3);
+      spawnMole();
+    }
+    updateMoles(dt);
+
+    // hits: if your orb touches a mole, it's whacked (no swing speed needed)
+    for (const m of moles) {
+      if (m.phase !== 'rising' && m.phase !== 'up') continue;
+      const head = moleHead(m);
+      for (const h of hands) {
+        if (Math.hypot(h.x - head.x, h.y - head.y) < head.r + 46*S) { whack(m, h); break; }
+      }
+    }
+  } else {
+    updateMoles(dt);
+  }
+
+  if (state === 'results') {
+    // hold-circles: replay + mode switch
+    const rc = { x: W/2, y: H*0.62, r: 74*S };
+    const mc = { x: W/2, y: H*0.82, r: 54*S };
+    let tR = false, tM = false;
+    for (const h of hands) {
+      if (Math.hypot(h.x - rc.x, h.y - rc.y) < rc.r + 30*S) tR = true;
+      if (Math.hypot(h.x - mc.x, h.y - mc.y) < mc.r + 30*S) tM = true;
+    }
+    holdReplay = tR ? holdReplay + dt : 0;
+    holdMode = tM ? holdMode + dt : 0;
+    if (holdReplay > 1.2) startCountdown();
+    else if (holdMode > 1.2) { mode = mode === 1 ? 2 : 1; startCountdown(); }
+  }
+
+  for (const h of hands) prevHands.set(h.id, { x: h.x, y: h.y, t: simTime });
+
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 700*S*dt;
+    p.life -= p.decay * dt;
+    if (p.life <= 0) parts.splice(i, 1);
+  }
+  for (let i = texts.length - 1; i >= 0; i--) {
+    texts[i].y -= 30 * S * dt; texts[i].life -= dt;
+    if (texts[i].life <= 0) texts.splice(i, 1);
+  }
+  for (let i = confetti.length - 1; i >= 0; i--) {
+    const c = confetti[i];
+    c.y += c.vy * dt; c.sway += dt * 4; c.x += Math.sin(c.sway) * 40 * S * dt; c.life -= dt;
+    if (c.y > H + 20 || c.life <= 0) confetti.splice(i, 1);
+  }
+}
+
+// ================= drawing =================
+function drawHole(i) {
+  const [nx, ny] = holes()[i];
+  const x = nx * W, y = ny * H;
+  const r = MOLE_R();
+  // dirt mound behind
+  ctx.fillStyle = '#4a3018';
+  ctx.beginPath(); ctx.ellipse(x, y + 4*S, r*1.45, r*0.55, 0, 0, Math.PI*2); ctx.fill();
+  // hole
+  const g = ctx.createRadialGradient(x, y, r*0.2, x, y, r*1.25);
+  g.addColorStop(0, '#050302'); g.addColorStop(1, '#241407');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.ellipse(x, y, r*1.25, r*0.45, 0, 0, Math.PI*2); ctx.fill();
+}
+
+function drawHoleRim(i) {
+  const [nx, ny] = holes()[i];
+  const x = nx * W, y = ny * H;
+  const r = MOLE_R();
+  ctx.fillStyle = '#6b4226';
+  ctx.beginPath(); ctx.ellipse(x, y + r*0.18, r*1.32, r*0.34, 0, 0, Math.PI); ctx.fill();
+  ctx.fillStyle = '#7d5233';
+  ctx.beginPath(); ctx.ellipse(x, y + r*0.14, r*1.28, r*0.24, 0, 0, Math.PI); ctx.fill();
+  // grass tufts
+  ctx.fillStyle = '#3f8c3f';
+  for (const [tx, tw] of [[-1.2, 0.14], [-0.85, 0.1], [0.9, 0.12], [1.18, 0.1]]) {
+    ctx.beginPath();
+    ctx.moveTo(x + tx*r, y + r*0.25);
+    ctx.lineTo(x + (tx + tw/2)*r, y - r*0.1);
+    ctx.lineTo(x + (tx + tw)*r, y + r*0.25);
+    ctx.closePath(); ctx.fill();
+  }
+}
+
+function drawMole(m) {
+  const [nx, ny] = holes()[m.hole];
+  const hx = nx * W, hy = ny * H;
+  const r = MOLE_R() * (m.scale || 1);
+  const p = moleRise(m);
+  const squish = m.phase === 'squished';
+  const wig = Math.sin(simTime*5 + m.wig) * 0.05;
+
+  ctx.save();
+  // clip so the mole rises out of the hole
+  ctx.beginPath();
+  ctx.rect(hx - r*1.5, hy - r*3.4, r*3, r*3.4 + r*0.2);
+  ctx.clip();
+  ctx.translate(hx, hy - r*1.15*p + (squish ? r*0.75 : 0));
+  ctx.rotate(squish ? 0 : wig);
+  if (squish) ctx.scale(1.25, 0.4);
+
+  // body
+  const body = m.kind === 'gold' ? ['#ffe06b', '#c9962a']
+             : m.kind === 'bomb' ? ['#8a8f9a', '#3d414b']
+             : m.kind === 'swift' ? ['#9fb8d9', '#54718f']
+             : ['#a06a42', '#6b4226'];
+  const bg = ctx.createRadialGradient(-r*0.3, -r*0.5, r*0.2, 0, 0, r*1.3);
+  bg.addColorStop(0, body[0]); bg.addColorStop(1, body[1]);
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.moveTo(-r*0.85, r*0.6);
+  ctx.quadraticCurveTo(-r*0.95, -r*1.15, 0, -r*1.15);
+  ctx.quadraticCurveTo(r*0.95, -r*1.15, r*0.85, r*0.6);
+  ctx.closePath(); ctx.fill();
+  // swift moles have speed lines
+  if (m.kind === 'swift' && !squish) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 3*S; ctx.lineCap = 'round';
+    for (const sy of [-r*0.9, -r*0.6, -r*0.3]) {
+      ctx.beginPath(); ctx.moveTo(-r*1.25, sy); ctx.lineTo(-r*0.95, sy); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(r*0.95, sy); ctx.lineTo(r*1.25, sy); ctx.stroke();
+    }
+  }
+  // belly
+  ctx.fillStyle = m.kind === 'gold' ? '#fff3c4' : m.kind === 'bomb' ? '#b8bdc7' : m.kind === 'swift' ? '#cfdcec' : '#c99a6b';
+  ctx.beginPath(); ctx.ellipse(0, -r*0.05, r*0.45, r*0.55, 0, 0, Math.PI*2); ctx.fill();
+  // paws on the rim
+  ctx.fillStyle = body[0];
+  ctx.beginPath(); ctx.arc(-r*0.62, r*0.35, r*0.2, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(r*0.62, r*0.35, r*0.2, 0, Math.PI*2); ctx.fill();
+
+  if (squish) {
+    // X eyes
+    ctx.strokeStyle = '#26160c'; ctx.lineWidth = 4*S; ctx.lineCap = 'round';
+    for (const ex of [-r*0.3, r*0.3]) {
+      ctx.beginPath();
+      ctx.moveTo(ex - r*0.1, -r*0.75); ctx.lineTo(ex + r*0.1, -r*0.55);
+      ctx.moveTo(ex + r*0.1, -r*0.75); ctx.lineTo(ex - r*0.1, -r*0.55);
+      ctx.stroke();
+    }
+  } else if (m.kind === 'bomb') {
+    // angry robo-mole with a fuse
+    ctx.strokeStyle = '#5a3c22'; ctx.lineWidth = 4*S;
+    ctx.beginPath(); ctx.moveTo(0, -r*1.12); ctx.quadraticCurveTo(r*0.25, -r*1.4, r*0.42, -r*1.32); ctx.stroke();
+    ctx.fillStyle = '#ffd23d';
+    ctx.beginPath(); ctx.arc(r*0.42, -r*1.32, (3.5 + Math.sin(tick*0.5)*1.5)*S, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#ff4545';
+    ctx.beginPath(); ctx.arc(-r*0.3, -r*0.62, r*0.13, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(r*0.3, -r*0.62, r*0.13, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#2b2f38'; ctx.lineWidth = 5*S;
+    ctx.beginPath(); ctx.moveTo(-r*0.5, -r*0.85); ctx.lineTo(-r*0.12, -r*0.72); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r*0.5, -r*0.85); ctx.lineTo(r*0.12, -r*0.72); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = `${Math.round(r*0.5)}px sans-serif`; ctx.textAlign = 'center';
+    ctx.fillText('💀', 0, r*0.15);
+    ctx.textAlign = 'left';
+  } else {
+    // friendly mole face
+    const blink = Math.sin(simTime*2.3 + m.wig*3) > 0.94;
+    ctx.fillStyle = '#fff';
+    if (!blink) {
+      ctx.beginPath(); ctx.arc(-r*0.3, -r*0.62, r*0.16, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(r*0.3, -r*0.62, r*0.16, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#26160c';
+      ctx.beginPath(); ctx.arc(-r*0.27, -r*0.6, r*0.08, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(r*0.33, -r*0.6, r*0.08, 0, Math.PI*2); ctx.fill();
+    } else {
+      ctx.strokeStyle = '#26160c'; ctx.lineWidth = 3*S;
+      ctx.beginPath(); ctx.moveTo(-r*0.42, -r*0.62); ctx.lineTo(-r*0.18, -r*0.62); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(r*0.18, -r*0.62); ctx.lineTo(r*0.42, -r*0.62); ctx.stroke();
+    }
+    // snout
+    ctx.fillStyle = '#ff9aa8';
+    ctx.beginPath(); ctx.ellipse(0, -r*0.42, r*0.16, r*0.12, 0, 0, Math.PI*2); ctx.fill();
+    // teeth
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(-r*0.09, -r*0.3, r*0.08, r*0.14);
+    ctx.fillRect(r*0.01, -r*0.3, r*0.08, r*0.14);
+    // whiskers
+    ctx.strokeStyle = 'rgba(40,25,12,0.7)'; ctx.lineWidth = 1.5*S;
+    for (const side of [-1, 1]) for (const dy of [-0.46, -0.38]) {
+      ctx.beginPath();
+      ctx.moveTo(side*r*0.18, r*dy - r*0.0);
+      ctx.lineTo(side*r*0.55, r*(dy - 0.04));
+      ctx.stroke();
+    }
+    // gold sparkle
+    if (m.kind === 'gold') {
+      const a = simTime*3 + m.wig;
+      ctx.fillStyle = '#fff';
+      ctx.font = `${Math.round(r*0.35)}px sans-serif`;
+      ctx.fillText('✦', Math.cos(a)*r*0.55 - r*0.1, -r*0.9 + Math.sin(a)*r*0.15);
+    }
+  }
+  ctx.restore();
+
+  // dizzy stars over a squished mole
+  if (squish) {
+    const a = simTime * 6;
+    ctx.fillStyle = '#ffd23d';
+    ctx.font = `${Math.round(r*0.4)}px sans-serif`;
+    for (let k = 0; k < 3; k++) {
+      const aa = a + k * Math.PI * 2/3;
+      ctx.fillText('★', hx + Math.cos(aa)*r*0.7 - r*0.15, hy - r*0.5 + Math.sin(aa)*r*0.2);
+    }
+  }
+}
+
+function drawBodies() {
+  // glowing energy orbs centered on your hands — blue = P1, red = P2
+  for (const h of allHands()) {
+    const p = h.player || 0;
+    const [cr, cg, cb] = PRGB[p];
+    const r = 44*S * (1 + 0.06 * Math.sin(simTime*6 + p*2));
+    const grad = ctx.createRadialGradient(h.x, h.y, 2, h.x, h.y, r*1.7);
+    grad.addColorStop(0, 'rgba(255,255,255,0.95)');
+    grad.addColorStop(0.4, `rgba(${cr},${cg},${cb},0.85)`);
+    grad.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.arc(h.x, h.y, r*1.7, 0, Math.PI*2); ctx.fill();
+    // crisp ring
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 3*S;
+    ctx.beginPath(); ctx.arc(h.x, h.y, r*0.8, 0, Math.PI*2); ctx.stroke();
+    ctx.strokeStyle = `rgba(${cr},${cg},${cb},0.5)`; ctx.lineWidth = 2*S;
+    ctx.beginPath(); ctx.arc(h.x, h.y, r*1.05 + 3*S*Math.sin(simTime*4 + p), 0, Math.PI*2); ctx.stroke();
+    // motion glow when swinging fast
+    if ((h.speed || 0) > 700*S) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 6*S;
+      ctx.beginPath(); ctx.arc(h.x, h.y, r*1.35, 0, Math.PI*2); ctx.stroke();
+    }
+  }
+}
+
+function drawHUD() {
+  // scores
+  const chip = (x, align, label, val, col, dot) => {
+    ctx.textAlign = align;
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    const w2 = 170*S;
+    ctx.beginPath(); ctx.roundRect(align === 'left' ? x - 12*S : x - w2 + 12*S, 18*S, w2, 64*S, 14*S); ctx.fill();
+    ctx.fillStyle = col; ctx.font = `bold ${Math.round(20*S)}px sans-serif`;
+    ctx.fillText(label, x, 44*S);
+    ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.round(30*S)}px sans-serif`;
+    ctx.fillText(dot + ' ' + val, x, 76*S);
+    ctx.textAlign = 'left';
+  };
+  chip(30*S, 'left', mode === 2 ? 'PLAYER 1' : 'SCORE' + (best ? '  ·  BEST ' + best : ''), scores[0], PCOL[0], '🔵');
+  if (mode === 2) chip(W - 30*S, 'right', 'PLAYER 2', scores[1], PCOL[1], '🔴');
+
+  // timer
+  if (state === 'play' || state === 'countdown') {
+    const frac = clamp(timeLeft / ROUND, 0, 1);
+    const bw = W*0.26, bx = W/2 - bw/2, by = 26*S;
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.beginPath(); ctx.roundRect(bx - 10*S, by - 8*S, bw + 20*S, 46*S, 12*S); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.2)';
+    ctx.beginPath(); ctx.roundRect(bx, by, bw, 12*S, 6*S); ctx.fill();
+    ctx.fillStyle = timeLeft < 10 ? '#ff5d5d' : '#8ee05f';
+    ctx.beginPath(); ctx.roundRect(bx, by, bw * frac, 12*S, 6*S); ctx.fill();
+    ctx.fillStyle = timeLeft < 10 && tick % 30 < 15 ? '#ff5d5d' : '#fff';
+    ctx.textAlign = 'center'; ctx.font = `bold ${Math.round(22*S)}px sans-serif`;
+    ctx.fillText(Math.ceil(timeLeft) + 's', W/2, by + 36*S);
+    ctx.textAlign = 'left';
+  }
+
+  // hurry-up red edges
+  if (state === 'play' && timeLeft < 10) {
+    const a = 0.14 + 0.1 * Math.sin(tick * 0.25);
+    const eg = ctx.createLinearGradient(0, 0, 0, H);
+    ctx.strokeStyle = `rgba(255, 60, 60, ${a})`;
+    ctx.lineWidth = 26*S;
+    ctx.strokeRect(0, 0, W, H);
+  }
+
+  for (const t of texts) {
+    ctx.textAlign = 'center';
+    ctx.globalAlpha = clamp(t.life * 1.5, 0, 1);
+    ctx.fillStyle = t.c;
+    ctx.font = `bold ${Math.round((t.big ? 46 : 30)*S)}px sans-serif`;
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 4*S;
+    ctx.strokeText(t.str, t.x, t.y);
+    ctx.fillText(t.str, t.x, t.y);
+    ctx.globalAlpha = 1; ctx.textAlign = 'left';
+  }
+
+  for (const c of confetti) {
+    ctx.fillStyle = c.c;
+    ctx.fillRect(c.x, c.y, c.sz, c.sz * 0.6);
+  }
+
+  if (state === 'countdown') {
+    ctx.textAlign = 'center';
+    const n = Math.ceil(Math.max(0, cdT - 0.6));
+    ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = n > 0 ? '#fff' : '#8ee05f';
+    ctx.font = `bold ${Math.round(170*S)}px sans-serif`;
+    ctx.fillText(n > 0 ? n : 'GO!', W/2, H/2 + 60*S);
+    ctx.font = `bold ${Math.round(26*S)}px sans-serif`;
+    ctx.fillStyle = '#fff';
+    ctx.fillText(mode === 2 ? 'P1 left side · P2 right side — hands ready!' : 'Hands ready!', W/2, H/2 + 120*S);
+    ctx.textAlign = 'left';
+  }
+
+  if (state === 'results') {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffd23d'; ctx.font = `bold ${Math.round(64*S)}px sans-serif`;
+    ctx.fillText('⏱ TIME UP!', W/2, H*0.2);
+    ctx.font = `bold ${Math.round(40*S)}px sans-serif`;
+    if (mode === 2) {
+      const win = scores[0] === scores[1] ? -1 : scores[0] > scores[1] ? 0 : 1;
+      ctx.fillStyle = PCOL[0]; ctx.fillText('P1: ' + scores[0], W*0.38, H*0.32);
+      ctx.fillStyle = PCOL[1]; ctx.fillText('P2: ' + scores[1], W*0.62, H*0.32);
+      ctx.fillStyle = win === -1 ? '#fff' : PCOL[win];
+      ctx.font = `bold ${Math.round(52*S)}px sans-serif`;
+      ctx.fillText(win === -1 ? "IT'S A TIE!" : `PLAYER ${win+1} WINS! 🏆`, W/2, H*0.44);
+    } else {
+      ctx.fillStyle = '#fff';
+      ctx.fillText('SCORE: ' + scores[0], W/2, H*0.34);
+      ctx.font = `bold ${Math.round(30*S)}px sans-serif`;
+      ctx.fillStyle = newBest ? '#ffd23d' : 'rgba(255,255,255,0.7)';
+      ctx.fillText(newBest ? '🌟 NEW BEST! 🌟' : 'BEST: ' + best, W/2, H*0.42);
+    }
+    // hold circles
+    const circle = (cx, cy, r, hold, label, col) => {
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.fill();
+      ctx.strokeStyle = col; ctx.lineWidth = 8*S;
+      ctx.beginPath(); ctx.arc(cx, cy, r, -Math.PI/2, -Math.PI/2 + Math.PI*2*clamp(hold/1.2, 0, 1)); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 2*S;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.round(r*0.32)}px sans-serif`;
+      ctx.fillText(label, cx, cy + r*0.1);
+    };
+    circle(W/2, H*0.62, 74*S, holdReplay, '▶ PLAY AGAIN', '#8ee05f');
+    circle(W/2, H*0.82, 54*S, holdMode, mode === 1 ? '👥 2P' : '👤 1P', '#59b7ff');
+    ctx.font = `${Math.round(16*S)}px sans-serif`; ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText('hold a hand on a circle', W/2, H*0.92);
+    ctx.textAlign = 'left';
+  }
+
+  // tracking status
+  ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.font = `${Math.round(14*S)}px sans-serif`;
+  ctx.fillText(posesDraw.length === 0 ? '🕴 step back so the camera can see you'
+             : posesDraw.length === 1 ? (mode === 2 ? '🕴 tracking 1 of 2 players' : '🕴 tracking you')
+             : '🕴🕴 tracking 2 players', 24, H - 16);
+}
+
+function render() {
+  // full-screen mirrored camera = the arena
+  ctx.fillStyle = '#101a12';
+  ctx.fillRect(0, 0, W, H);
+  if (video.readyState >= 2) {
+    const m = videoMapping();
+    ctx.save();
+    ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(video, m.ox, m.oy, m.dw, m.dh);
+    ctx.restore();
+  }
+  // vignette
+  const vg = ctx.createRadialGradient(W/2, H/2, Math.min(W,H)*0.4, W/2, H/2, Math.max(W,H)*0.75);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.4)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+  // 2P: split the arena into two halves
+  if (mode === 2 && state !== 'menu') {
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 4*S;
+    ctx.setLineDash([18*S, 14*S]);
+    ctx.beginPath(); ctx.moveTo(W/2, 110*S); ctx.lineTo(W/2, H - 30*S); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = `bold ${Math.round(22*S)}px sans-serif`; ctx.textAlign = 'center';
+    ctx.fillStyle = PCOL[0]; ctx.fillText('P1 ZONE', W*0.25, 120*S);
+    ctx.fillStyle = PCOL[1]; ctx.fillText('P2 ZONE', W*0.75, 120*S);
+    ctx.textAlign = 'left';
+  }
+  for (let i = 0; i < holes().length; i++) drawHole(i);
+  for (const m of moles) drawMole(m);
+  for (let i = 0; i < holes().length; i++) drawHoleRim(i);
+
+  for (const p of parts) {
+    ctx.globalAlpha = clamp(p.life, 0, 1);
+    if (p.kind === 'star') {
+      ctx.fillStyle = p.c; ctx.font = `${Math.round(p.sz*3)}px sans-serif`;
+      ctx.fillText('★', p.x, p.y);
+    } else {
+      ctx.fillStyle = p.c;
+      ctx.fillRect(p.x - p.sz/2, p.y - p.sz/2, p.sz, p.sz);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  drawBodies();
+  drawHUD();
+}
+
+// ================= boot =================
+async function main() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    menuErr.textContent = 'Camera API unavailable — open http://localhost:8744/wackamole.html (not file://).';
+    return;
+  }
+  const b1 = document.getElementById('btn1p'), b2 = document.getElementById('btn2p');
+  b1.disabled = b2.disabled = true;
+  b1.textContent = '⏳ LOADING…';
+  const vision = await FilesetResolver.forVisionTasks(
+    "/vendor");
+  const opts = {
+    baseOptions: {
+      modelAssetPath: "apple-vision:pose",
+      delegate: "GPU" },
+    runningMode: "VIDEO", numPoses: 2 };
+  let landmarker;
+  try { landmarker = await PoseLandmarker.createFromOptions(vision, opts); }
+  catch { opts.baseOptions.delegate = "CPU"; landmarker = await PoseLandmarker.createFromOptions(vision, opts); }
+  b1.disabled = b2.disabled = false;
+  b1.textContent = '👤 1 PLAYER';
+
+  const begin = async (m) => {
+    initAudio();
+    mode = m;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 960, height: 540 } });
+      video.srcObject = stream;
+      await new Promise(r => { video.onloadedmetadata = r; });
+      await video.play();
+    } catch (e) {
+      menuErr.textContent = e.name === 'NotAllowedError'
+        ? 'Camera denied — allow camera access for localhost, then reload.'
+        : 'Camera failed: ' + (e.message || e);
+      return;
+    }
+    menu.hidden = true;
+    startCountdown();
+
+    let lastVideoTime = -1, lastTs = performance.now();
+    function loop() {
+      const ts = performance.now();
+      const dt = Math.min(0.05, (ts - lastTs)/1000);
+      lastTs = ts;
+      if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        try { readPoses(landmarker.detectForVideo(video, ts).landmarks || []); } catch {}
+      }
+      update(dt);
+      render();
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  };
+  b1.onclick = () => begin(1);
+  b2.onclick = () => begin(2);
+}
+
+// debug hook: synchronous stepper + injected hands (same code paths as real tracking)
+window.__mole = {
+  state: () => state, scores: () => [...scores], mode: () => mode,
+  get moles(){ return moles; }, time: () => timeLeft,
+  setTime(t) { timeLeft = t; },
+  setMode(m) { mode = m; },
+  begin() { startCountdown(); },
+  auto(v) { autoSpawn = v; },
+  holes: () => holes(),
+  spawn(holeIdx, kind) { spawnMole(holeIdx, kind); },
+  hand(i, x, y, player) {
+    if (x === null) { debugHands = debugHands.filter(h => h.id !== 'dbg' + i); return; }
+    let h = debugHands.find(h => h.id === 'dbg' + i);
+    if (!h) { h = { id: 'dbg' + i }; debugHands.push(h); }
+    h.x = x; h.y = y; h.player = player || 0;
+  },
+  step(n = 1) { for (let i = 0; i < n; i++) update(1/60); render(); },
+};
+
+main().catch(err => { menuErr.textContent = 'Setup failed: ' + (err.message || err); console.error(err); });
+</script>
+</body>
+</html>

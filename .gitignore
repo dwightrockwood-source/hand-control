@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+._*
+
+# Build output
+build/
+*.app
+*.dmg
+*.zip
+
+# Secrets and signing material
+*private_key*
+*.p12
+*.cer
+*.pem
+*.keychain-db
+keychain_passphrase.txt
+
+# Xcode
+xcuserdata/
+*.xcuserstate
+DerivedData/

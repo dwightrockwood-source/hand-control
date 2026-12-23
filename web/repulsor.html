@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Repulsor Sim</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #030612; color: #cfe9ff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  #game { position: fixed; inset: 0; display: block; }
+  #video { display: none; }
+  #overlayUI {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px;
+    background: rgba(2, 5, 16, 0.88); z-index: 10; text-align: center;
+  }
+  #overlayUI h1 {
+    font-size: 44px; margin: 0; letter-spacing: 4px; color: #7fd4ff;
+    text-shadow: 0 0 24px rgba(90, 190, 255, 0.8);
+  }
+  #overlayUI p { margin: 0; font-size: 16px; color: #9db8d6; max-width: 480px; line-height: 1.5; }
+  #startBtn {
+    font-size: 22px; padding: 14px 42px; border-radius: 12px; border: 2px solid #58baff;
+    background: rgba(88, 186, 255, 0.12); color: #bfe6ff; cursor: pointer;
+    font-family: inherit; letter-spacing: 2px;
+  }
+  #startBtn:hover { background: rgba(88, 186, 255, 0.28); }
+  #overlayUI .err { color: #ff9d9d; white-space: pre-wrap; max-width: 520px; }
+  #muteBtn {
+    position: fixed; top: 14px; right: 14px; z-index: 5;
+    font-size: 14px; padding: 8px 14px; border-radius: 8px; border: none;
+    background: rgba(255,255,255,0.08); color: #ccc; cursor: pointer; font-family: inherit;
+  }
+  #overlayUI[hidden] { display: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<video id="video" autoplay playsinline muted></video>
+<button id="muteBtn" hidden>🔊 Sound on</button>
+
+<div id="overlayUI">
+  <h1>REPULSOR SIM</h1>
+  <p>Aim with your palm. Make a <b>fist</b>, then <b>snap your hand open</b> at the
+     screen to fire. Both hands work — dual wield like Stark.
+     Drones and TNT balloons are inbound.</p>
+  <button id="startBtn">▶ START</button>
+  <p class="err" id="overlayErr"></p>
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "/vendor/handtrack.js";
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const video = document.getElementById('video');
+const overlayUI = document.getElementById('overlayUI');
+const overlayErr = document.getElementById('overlayErr');
+const startBtn = document.getElementById('startBtn');
+const muteBtn = document.getElementById('muteBtn');
+
+let W = 0, H = 0;
+function resize() { W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
+window.addEventListener('resize', resize);
+resize();
+
+// ================= Audio (synthesized, no files) =================
+let actx = null, muted = false;
+function initAudio() { if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)(); }
+muteBtn.addEventListener('click', () => {
+  muted = !muted;
+  muteBtn.textContent = muted ? '🔇 Muted' : '🔊 Sound on';
+});
+
+function sfxFire() {
+  if (!actx || muted) return;
+  const t = actx.currentTime;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = 'sawtooth';
+  o.frequency.setValueAtTime(820, t);
+  o.frequency.exponentialRampToValueAtTime(140, t + 0.16);
+  g.gain.setValueAtTime(0.18, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+  o.connect(g).connect(actx.destination);
+  o.start(t); o.stop(t + 0.2);
+}
+
+function sfxBoom(big) {
+  if (!actx || muted) return;
+  const t = actx.currentTime;
+  const dur = big ? 0.6 : 0.35;
+  const buf = actx.createBuffer(1, actx.sampleRate * dur, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+  const src = actx.createBufferSource(); src.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = big ? 320 : 600;
+  const g = actx.createGain();
+  g.gain.setValueAtTime(big ? 0.5 : 0.3, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  src.connect(f).connect(g).connect(actx.destination);
+  src.start(t);
+}
+
+// ================= Game state =================
+const drones = [], bolts = [], particles = [], floaters = [];
+let score = 0, wave = 1, waveClock = 0, spawnClock = 0, shake = 0;
+let statusText = 'Show a hand to the camera ✋';
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+
+// ---- Targets: drawn machines, not dots ----
+function spawnDrone() {
+  const roll = Math.random();
+  const fromLeft = Math.random() < 0.5;
+  if (roll < 0.18 && wave >= 2) {
+    // TNT crate hanging from a balloon, floats up from the bottom
+    drones.push({ type: 'crate', x: rand(W * 0.15, W * 0.85), y: H + 60,
+                  vx: rand(-0.4, 0.4), vy: rand(-1.1, -0.7), hp: 1, r: 34, t: 0 });
+  } else if (roll < 0.42 && wave >= 2) {
+    drones.push({ type: 'heavy', x: fromLeft ? -70 : W + 70, y: rand(H * 0.1, H * 0.55),
+                  vx: (fromLeft ? 1 : -1) * rand(0.7, 1.1) * (1 + wave * 0.06),
+                  vy: 0, hp: 3, r: 34, t: 0, bob: rand(0, 6) });
+  } else {
+    drones.push({ type: 'scout', x: fromLeft ? -50 : W + 50, y: rand(H * 0.08, H * 0.6),
+                  vx: (fromLeft ? 1 : -1) * rand(1.6, 2.4) * (1 + wave * 0.08),
+                  vy: 0, hp: 1, r: 24, t: 0, bob: rand(0, 6) });
+  }
+}
+
+function drawDrone(d) {
+  ctx.save();
+  ctx.translate(d.x, d.y + Math.sin(d.t * 2 + (d.bob || 0)) * 6);
+
+  if (d.type === 'crate') {
+    // balloon
+    const bg = ctx.createRadialGradient(-6, -58, 4, 0, -52, 22);
+    bg.addColorStop(0, '#ff8a80'); bg.addColorStop(1, '#c62828');
+    ctx.fillStyle = bg;
+    ctx.beginPath(); ctx.ellipse(0, -52, 18, 22, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#9a8f7a'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(0, -30); ctx.lineTo(0, -16); ctx.stroke();
+    // crate
+    ctx.fillStyle = '#8d6e63';
+    ctx.fillRect(-16, -16, 32, 32);
+    ctx.strokeStyle = '#5d4037'; ctx.lineWidth = 2;
+    ctx.strokeRect(-16, -16, 32, 32);
+    ctx.beginPath();
+    ctx.moveTo(-16, -16); ctx.lineTo(16, 16); ctx.moveTo(16, -16); ctx.lineTo(-16, 16);
+    ctx.stroke();
+    ctx.fillStyle = '#ffeb3b'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('TNT', 0, 4);
+  } else {
+    const scout = d.type === 'scout';
+    const bw = scout ? 20 : 34, bh = scout ? 9 : 15;
+    // rotor arms
+    ctx.strokeStyle = '#546e7a'; ctx.lineWidth = scout ? 2.5 : 4;
+    ctx.beginPath();
+    ctx.moveTo(-bw, 0); ctx.lineTo(-bw - 12, -8);
+    ctx.moveTo(bw, 0); ctx.lineTo(bw + 12, -8);
+    ctx.stroke();
+    // spinning rotors (ellipses squash with time = spin)
+    const spin = Math.abs(Math.sin(d.t * 26));
+    ctx.fillStyle = 'rgba(176, 190, 197, 0.8)';
+    for (const sx of [-bw - 12, bw + 12]) {
+      ctx.beginPath();
+      ctx.ellipse(sx, -10, scout ? 12 : 17, 3 + spin * 2, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // body
+    const g = ctx.createLinearGradient(0, -bh, 0, bh);
+    g.addColorStop(0, scout ? '#90a4ae' : '#78909c');
+    g.addColorStop(1, scout ? '#455a64' : '#263238');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.roundRect(-bw, -bh, bw * 2, bh * 2, 6);
+    ctx.fill();
+    if (!scout) { // armor rivets
+      ctx.fillStyle = '#37474f';
+      for (const rx of [-20, -7, 7, 20]) { ctx.beginPath(); ctx.arc(rx, 0, 2.2, 0, Math.PI * 2); ctx.fill(); }
+      ctx.strokeStyle = '#1c262b'; ctx.lineWidth = 1.5; ctx.strokeRect(-bw + 4, -bh + 3, bw * 2 - 8, bh * 2 - 6);
+    }
+    // glowing red eye
+    const blink = 0.6 + 0.4 * Math.sin(d.t * 8);
+    ctx.fillStyle = `rgba(255, 60, 60, ${blink})`;
+    ctx.shadowColor = 'red'; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(0, 1, scout ? 3.5 : 5, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    // hp pips for heavies
+    if (!scout) {
+      for (let i = 0; i < d.hp; i++) {
+        ctx.fillStyle = '#ffca28';
+        ctx.fillRect(-12 + i * 9, -bh - 7, 6, 3);
+      }
+    }
+  }
+  ctx.restore();
+}
+
+function explode(d) {
+  const big = d.type !== 'scout';
+  sfxBoom(big);
+  shake = Math.min(14, shake + (big ? 10 : 5));
+  const n = big ? 26 : 16;
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI * 2), sp = rand(2, big ? 9 : 6);
+    particles.push({ x: d.x, y: d.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 1,
+                     life: 1, decay: rand(0.02, 0.045), size: rand(2, 5),
+                     color: ['#ffd54f', '#ff9800', '#ff5722', '#fff59d'][i % 4], kind: 'spark' });
+  }
+  for (let i = 0; i < 7; i++) {
+    particles.push({ x: d.x + rand(-10, 10), y: d.y + rand(-10, 10), vx: rand(-0.6, 0.6), vy: rand(-1.4, -0.4),
+                     life: 1, decay: rand(0.012, 0.02), size: rand(10, 22), color: '', kind: 'smoke' });
+  }
+  particles.push({ x: d.x, y: d.y, vx: 0, vy: 0, life: 1, decay: 0.09, size: big ? 60 : 38, color: '', kind: 'flash' });
+  const pts = d.type === 'scout' ? 100 : d.type === 'heavy' ? 300 : 250;
+  score += pts;
+  floaters.push({ x: d.x, y: d.y - 20, text: '+' + pts, life: 1 });
+}
+
+// ================= Hands =================
+// Match detected palms to previous frame's hands by distance (no handedness API needed).
+let handStates = []; // { x, y, open, firedAt, flash }
+
+const dist2 = (a, b) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2;
+
+function fingersExtended(lm) {
+  const wrist = lm[0];
+  const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  let count = 0;
+  for (const [pip, tip] of [[6, 8], [10, 12], [14, 16], [18, 20]]) {
+    if (d(lm[tip], wrist) > d(lm[pip], wrist)) count++;
+  }
+  return count;
+}
+
+function updateHands(allLandmarks, ts) {
+  const seen = [];
+  for (const lm of allLandmarks) {
+    // palm center: wrist + finger bases, mirrored to match what you see
+    let px = 0, py = 0;
+    for (const i of [0, 5, 9, 13, 17]) { px += 1 - lm[i].x; py += lm[i].y; }
+    const palm = { x: (px / 5) * W, y: (py / 5) * H };
+    const ext = fingersExtended(lm);
+
+    // find nearest previous hand within a quarter of the screen
+    let best = null, bestD = (W * 0.25) ** 2;
+    for (const h of handStates) {
+      if (seen.includes(h)) continue;
+      const dd = dist2(h, palm);
+      if (dd < bestD) { best = h; bestD = dd; }
+    }
+    if (!best) { best = { x: palm.x, y: palm.y, open: ext >= 3, firedAt: -1e9, flash: 0 }; handStates.push(best); }
+
+    const wasOpen = best.open;
+    // hysteresis: needs >=3 fingers to count as open, <=1 to count as closed
+    if (ext >= 3) best.open = true;
+    else if (ext <= 1) best.open = false;
+
+    best.x = palm.x; best.y = palm.y;
+
+    // FIRE on fist -> open snap
+    if (!wasOpen && best.open && ts - best.firedAt > 220) {
+      best.firedAt = ts;
+      best.flash = 1;
+      fireBolt(palm.x, palm.y);
+    }
+    seen.push(best);
+  }
+  handStates = seen; // hands that vanished are dropped
+}
+
+function fireBolt(x, y) {
+  sfxFire();
+  // auto-aim: nearest living drone
+  let target = null, bd = Infinity;
+  for (const d of drones) {
+    const dd = (d.x - x) ** 2 + (d.y - y) ** 2;
+    if (dd < bd) { bd = dd; target = d; }
+  }
+  let vx = 0, vy = -16;
+  if (target) {
+    const a = Math.atan2(target.y - y, target.x - x);
+    vx = Math.cos(a) * 16; vy = Math.sin(a) * 16;
+  }
+  bolts.push({ x, y, vx, vy, target, life: 90 });
+}
+
+function drawRepulsor(h, ts) {
+  const r = 20;
+  const charge = h.open ? 1 : 0.35;
+  h.flash = Math.max(0, h.flash - 0.06);
+  const g = ctx.createRadialGradient(h.x, h.y, 2, h.x, h.y, r + 26 * h.flash);
+  g.addColorStop(0, `rgba(255,255,255,${0.95 * charge})`);
+  g.addColorStop(0.45, `rgba(130,215,255,${0.75 * charge})`);
+  g.addColorStop(1, 'rgba(70,150,255,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(h.x, h.y, r + 26 * h.flash + 8, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = `rgba(180,230,255,${0.8 * charge})`;
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(h.x, h.y, r, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(h.x, h.y, r + 7 + Math.sin(ts / 120) * 2, 0, Math.PI * 2);
+  ctx.strokeStyle = `rgba(120,200,255,${0.35 * charge})`; ctx.stroke();
+}
+
+// ================= Update & render =================
+function update(ts, dt) {
+  waveClock += dt; spawnClock += dt;
+  const spawnEvery = Math.max(0.55, 1.7 - wave * 0.12);
+  if (spawnClock > spawnEvery && drones.length < 6 + wave) { spawnClock = 0; spawnDrone(); }
+  if (waveClock > 25) { waveClock = 0; wave++; floaters.push({ x: W / 2, y: H * 0.25, text: 'WAVE ' + wave, life: 1.6 }); }
+
+  for (const d of drones) {
+    d.t += dt;
+    d.x += d.vx; d.y += d.vy;
+    if (d.type !== 'crate' && Math.random() < 0.004) d.vy = rand(-0.8, 0.8); // jink
+    if (d.type !== 'crate') d.vy *= 0.98;
+  }
+  // off-screen cleanup
+  for (let i = drones.length - 1; i >= 0; i--) {
+    const d = drones[i];
+    if (d.x < -140 || d.x > W + 140 || d.y < -160 || d.y > H + 160) drones.splice(i, 1);
+  }
+
+  for (let i = bolts.length - 1; i >= 0; i--) {
+    const b = bolts[i];
+    // gentle homing while the target lives
+    if (b.target && drones.includes(b.target)) {
+      const a = Math.atan2(b.target.y - b.y, b.target.x - b.x);
+      const cur = Math.atan2(b.vy, b.vx);
+      let da = a - cur;
+      while (da > Math.PI) da -= 2 * Math.PI;
+      while (da < -Math.PI) da += 2 * Math.PI;
+      const na = cur + da * 0.15;
+      const sp = Math.hypot(b.vx, b.vy);
+      b.vx = Math.cos(na) * sp; b.vy = Math.sin(na) * sp;
+    }
+    b.x += b.vx; b.y += b.vy; b.life--;
+    let hit = false;
+    for (const d of drones) {
+      if ((d.x - b.x) ** 2 + (d.y - b.y) ** 2 < (d.r + 8) ** 2) {
+        d.hp--; hit = true;
+        particles.push({ x: b.x, y: b.y, vx: 0, vy: 0, life: 1, decay: 0.12, size: 16, color: '', kind: 'flash' });
+        if (d.hp <= 0) { explode(d); drones.splice(drones.indexOf(d), 1); }
+        break;
+      }
+    }
+    if (hit || b.life <= 0 || b.x < -40 || b.x > W + 40 || b.y < -40 || b.y > H + 40) bolts.splice(i, 1);
+  }
+
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    if (p.kind === 'spark') p.vy += 0.12;
+    if (p.kind === 'smoke') p.size += 0.35;
+    p.life -= p.decay;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = floaters.length - 1; i >= 0; i--) {
+    floaters[i].y -= 0.7; floaters[i].life -= 0.012;
+    if (floaters[i].life <= 0) floaters.splice(i, 1);
+  }
+  shake *= 0.86;
+}
+
+function render(ts) {
+  ctx.save();
+  if (shake > 0.3) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+
+  // background: dark sky + faint mirrored camera (HUD vibe)
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#04102a'); bg.addColorStop(1, '#020509');
+  ctx.fillStyle = bg; ctx.fillRect(-20, -20, W + 40, H + 40);
+  if (video.readyState >= 2) {
+    ctx.save();
+    ctx.globalAlpha = 0.20;
+    ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0, W, H);
+    ctx.restore();
+  }
+  // HUD grid
+  ctx.strokeStyle = 'rgba(80, 160, 255, 0.07)'; ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 90) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 90) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+  for (const d of drones) drawDrone(d);
+
+  // bolts
+  for (const b of bolts) {
+    const a = Math.atan2(b.vy, b.vx);
+    ctx.save();
+    ctx.translate(b.x, b.y); ctx.rotate(a);
+    ctx.shadowColor = '#7fd4ff'; ctx.shadowBlur = 14;
+    const g = ctx.createLinearGradient(-26, 0, 6, 0);
+    g.addColorStop(0, 'rgba(120,200,255,0)');
+    g.addColorStop(1, 'rgba(255,255,255,0.95)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.roundRect(-26, -3, 32, 6, 3); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+
+  // particles
+  for (const p of particles) {
+    if (p.kind === 'smoke') {
+      ctx.fillStyle = `rgba(90, 95, 105, ${0.25 * p.life})`;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+    } else if (p.kind === 'flash') {
+      ctx.fillStyle = `rgba(255, 240, 200, ${0.8 * p.life})`;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size * (1.6 - p.life * 0.6), 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.fillStyle = p.color;
+      ctx.globalAlpha = Math.max(0, p.life);
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  for (const h of handStates) drawRepulsor(h, ts);
+
+  // floaters + HUD
+  ctx.textAlign = 'center';
+  for (const f of floaters) {
+    ctx.fillStyle = `rgba(255, 235, 130, ${Math.min(1, f.life)})`;
+    ctx.font = f.text.startsWith('WAVE') ? 'bold 42px sans-serif' : 'bold 20px sans-serif';
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#bfe6ff'; ctx.font = 'bold 26px sans-serif';
+  ctx.fillText('SCORE ' + score, 20, 40);
+  ctx.font = '15px sans-serif'; ctx.fillStyle = '#7ea6cc';
+  ctx.fillText('WAVE ' + wave, 20, 64);
+  ctx.fillText(statusText, 20, H - 40);
+  ctx.fillStyle = '#57789a';
+  ctx.fillText('✊ fist → ✋ snap open = FIRE   ·   both hands work', 20, H - 18);
+
+  ctx.restore();
+}
+
+// ================= Main =================
+async function main() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    overlayErr.textContent =
+      'Camera API unavailable — open this page at exactly http://localhost:8744/repulsor.html\n(not file://, not an IP address).';
+    startBtn.disabled = true;
+    return;
+  }
+
+  startBtn.textContent = '⏳ LOADING…'; startBtn.disabled = true;
+
+  const vision = await FilesetResolver.forVisionTasks(
+    "/vendor"
+  );
+  const options = {
+    baseOptions: {
+      modelAssetPath: "apple-vision:hand",
+      delegate: "GPU",
+    },
+    runningMode: "VIDEO",
+    numHands: 2,
+  };
+  let handLandmarker;
+  try {
+    handLandmarker = await HandLandmarker.createFromOptions(vision, options);
+  } catch (e) {
+    options.baseOptions.delegate = "CPU";
+    handLandmarker = await HandLandmarker.createFromOptions(vision, options);
+  }
+
+  startBtn.textContent = '▶ START'; startBtn.disabled = false;
+
+  startBtn.addEventListener('click', async () => {
+    try {
+      initAudio();
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+      video.srcObject = stream;
+      await new Promise((r) => { video.onloadedmetadata = r; });
+      await video.play();
+    } catch (e) {
+      overlayErr.textContent = e.name === 'NotAllowedError'
+        ? 'Camera permission denied — allow camera access for localhost, then reload.'
+        : 'Camera failed: ' + (e.message || e);
+      return;
+    }
+    overlayUI.hidden = true;
+    muteBtn.hidden = false;
+
+    let lastVideoTime = -1, lastTs = performance.now();
+    for (let i = 0; i < 3; i++) spawnDrone(); // instant action
+
+    function loop() {
+      const ts = performance.now();
+      const dt = Math.min(0.05, (ts - lastTs) / 1000);
+      lastTs = ts;
+
+      if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        try {
+          const result = handLandmarker.detectForVideo(video, ts);
+          const lms = result.landmarks || [];
+          updateHands(lms, ts);
+          statusText = lms.length === 0 ? 'Show a hand to the camera ✋'
+                     : lms.length === 1 ? 'Hand locked 🎯 — snap open to fire'
+                     : 'DUAL WIELD 🎯🎯';
+        } catch (e) { /* keep the game running even if one detect call fails */ }
+      }
+      update(ts, dt);
+      render(ts);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  });
+}
+
+main().catch((err) => {
+  overlayErr.textContent = 'Setup failed: ' + (err.message || err);
+  console.error(err);
+});
+</script>
+</body>
+</html>

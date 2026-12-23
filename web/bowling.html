@@ -1,0 +1,1027 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Strike Alley — Body Bowling</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#1a1410;
+    font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  #game { position:fixed; inset:0; display:block; }
+  #video { display:none; }
+  .overlay {
+    position:fixed; inset:0; z-index:10; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:16px; text-align:center;
+    background:rgba(16,10,6,0.93); color:#fff2e0;
+  }
+  .overlay h1 { margin:0; font-size:50px; color:#ffab40; letter-spacing:2px;
+    text-shadow:0 3px 0 #7a4a00, 0 6px 20px rgba(0,0,0,0.8); }
+  .overlay p { margin:0; max-width:560px; font-size:16px; line-height:1.6; color:#e8cdb0; }
+  .overlay .btnrow { display:flex; gap:16px; }
+  .overlay button {
+    font-size:20px; padding:15px 36px; border-radius:14px; border:3px solid #ffab40;
+    background:rgba(255,171,64,0.15); color:#fff2e0; cursor:pointer; font-family:inherit; font-weight:700;
+  }
+  .overlay button:hover { background:rgba(255,171,64,0.35); }
+  .overlay .err { color:#ff9d9d; white-space:pre-wrap; }
+  .crow { font-size:15px; color:#e8cdb0; display:flex; align-items:center; gap:6px; }
+  .crow b { width:120px; text-align:right; }
+  .sw { display:inline-block; width:26px; height:26px; border-radius:50%;
+        cursor:pointer; border:3px solid transparent; }
+  .sw.sel { border-color:#fff; }
+  .chip { display:inline-block; padding:4px 14px; border-radius:10px; cursor:pointer;
+          border:2px solid rgba(255,255,255,0.25); background:rgba(255,255,255,0.08); font-weight:700; }
+  .chip.sel { border-color:#ffab40; background:rgba(255,171,64,0.25); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<video id="video" autoplay playsinline muted></video>
+
+<div class="overlay" id="menu">
+  <h1>🎳 STRIKE ALLEY</h1>
+  <p><b>Bowl with your body!</b> Move your hand <b>left and right to aim</b>, then just
+     <b>flick your wrist up</b> to let it rip — a bigger flick throws harder.
+     Flick sideways at the same time to curve it. Full 10-frame scoring: strikes, spares, the works.</p>
+  <div id="optRows" style="display:flex;flex-direction:column;gap:8px;align-items:center"></div>
+  <div class="btnrow">
+    <button id="btn1p">👤 1 PLAYER</button>
+    <button id="btn2p">👥 2 PLAYERS</button>
+  </div>
+  <p class="err" id="menuErr"></p>
+  <p style="font-size:13px;color:#8a6f56">keyboard fallback: ←/→ aim · hold space & release to throw · A/Z curve</p>
+</div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "/vendor/handtrack.js";
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const video = document.getElementById('video');
+const menu = document.getElementById('menu');
+const menuErr = document.getElementById('menuErr');
+
+let W = 0, H = 0, S = 1;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  S = Math.min(W, H) / 800;
+}
+window.addEventListener('resize', resize);
+resize();
+
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+const lerp = (a,b,t) => a + (b-a)*t;
+const rand = (a,b) => a + Math.random()*(b-a);
+
+// ================= audio =================
+let actx = null;
+function initAudio(){ if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)(); }
+function tone(type, f0, f1, dur, vol, delay=0) {
+  if (!actx) return;
+  const t = actx.currentTime + delay;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type; o.frequency.setValueAtTime(f0, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30,f1), t+dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t+dur);
+  o.connect(g).connect(actx.destination); o.start(t); o.stop(t+dur+0.02);
+}
+function noise(dur, cutoff, vol, delay=0) {
+  if (!actx) return;
+  const t = actx.currentTime + delay;
+  const buf = actx.createBuffer(1, actx.sampleRate*dur, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i=0;i<d.length;i++) d[i] = (Math.random()*2-1)*(1-i/d.length);
+  const s = actx.createBufferSource(); s.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type='lowpass'; f.frequency.value = cutoff;
+  const g = actx.createGain(); g.gain.value = vol;
+  s.connect(f).connect(g).connect(actx.destination); s.start(t);
+}
+let rumble = null;
+function rollSound(on) {
+  if (!actx) return;
+  if (on && !rumble) {
+    const buf = actx.createBuffer(1, actx.sampleRate*1.2, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    let v = 0;
+    for (let i=0;i<d.length;i++){ v = v*0.97 + (Math.random()*2-1)*0.05; d[i]=v; }
+    const src = actx.createBufferSource(); src.buffer = buf; src.loop = true;
+    const f = actx.createBiquadFilter(); f.type='lowpass'; f.frequency.value = 220;
+    const g = actx.createGain(); g.gain.value = 0.35;
+    src.connect(f).connect(g).connect(actx.destination); src.start();
+    rumble = src;
+  } else if (!on && rumble) { try { rumble.stop(); } catch {} rumble = null; }
+}
+const sfx = {
+  release: () => noise(0.12, 1200, 0.2),
+  crash:   (n) => { noise(0.35, 2200, Math.min(0.5, 0.14 + n*0.045)); tone('sine', 220, 90, 0.2, 0.18);
+                    for (let i = 0; i < Math.min(n, 6); i++) tone('square', rand(700, 1400), rand(300, 600), 0.08, 0.05, i*0.03); },
+  strike:  () => { tone('sine', 523, 523, 0.14, 0.16); tone('sine', 659, 659, 0.14, 0.16, 0.12);
+                   tone('sine', 784, 784, 0.14, 0.16, 0.24); tone('sine', 1047, 1047, 0.4, 0.18, 0.36); },
+  spare:   () => { tone('sine', 523, 523, 0.14, 0.15); tone('sine', 784, 784, 0.3, 0.16, 0.14); },
+  gutter:  () => tone('sawtooth', 220, 90, 0.55, 0.15),
+  beep:    () => tone('sine', 880, 880, 0.1, 0.12),
+};
+
+// ================= config =================
+const BALL_COLORS = ['#7b3ff2', '#e33b4d', '#1fb6c9', '#ffab40', '#2fa04b', '#1b1b22', '#ff6db3'];
+const PIN_STYLES = [
+  ['classic', '⚪ Classic'], ['red', '🔴 Red'], ['blue', '🔵 Blue'],
+  ['gold', '🟡 Gold'], ['penguin', '🐧 Penguins'],
+];
+const cfg = Object.assign({ ball: '#7b3ff2', hand: 'right', pins: 'classic' },
+  JSON.parse(localStorage.getItem('bowlCfg') || '{}'));
+function saveCfg(){ localStorage.setItem('bowlCfg', JSON.stringify(cfg)); buildOptions(); }
+function buildOptions() {
+  document.getElementById('optRows').innerHTML =
+    `<div class="crow"><b>🎳 Ball</b>` + BALL_COLORS.map(c =>
+      `<span class="sw ${cfg.ball === c ? 'sel' : ''}" data-k="ball" data-v="${c}" style="background:${c}"></span>`).join('') + `</div>` +
+    `<div class="crow"><b>🖐 Bowl with</b>` + ['left', 'right'].map(h =>
+      `<span class="chip ${cfg.hand === h ? 'sel' : ''}" data-k="hand" data-v="${h}">${h.toUpperCase()} HAND</span>`).join('') + `</div>` +
+    `<div class="crow"><b>🎯 Pins</b>` + PIN_STYLES.map(([v, label]) =>
+      `<span class="chip ${cfg.pins === v ? 'sel' : ''}" data-k="pins" data-v="${v}">${label}</span>`).join('') + `</div>`;
+  document.querySelectorAll('#optRows [data-k]').forEach(el => el.onclick = () => {
+    cfg[el.dataset.k] = el.dataset.v; saveCfg();
+  });
+}
+buildOptions();
+
+const PCOL = ['#59b7ff', '#ff6d87'];
+
+// ================= lane geometry (pseudo-3D, z: 0 foul line -> 1 pins) =================
+const persp = (z) => z / (z + 0.42 * (1 - z));           // projective compression
+const laneY = (z) => lerp(H*0.93, H*0.345, persp(z));
+const laneHalf = (z) => lerp(W*0.28, W*0.055, persp(z));
+const laneScale = (z) => lerp(1, 0.26, persp(z));
+const CX = () => W/2;
+
+// pin triangle, head pin nearest (z smaller). x in lane units (-1..1)
+const PIN_SPOTS = [
+  { x: 0, z: 0.94 },
+  { x: -0.20, z: 0.965 }, { x: 0.20, z: 0.965 },
+  { x: -0.40, z: 0.99 }, { x: 0, z: 0.99 }, { x: 0.40, z: 0.99 },
+  { x: -0.60, z: 1.015 }, { x: -0.20, z: 1.015 }, { x: 0.20, z: 1.015 }, { x: 0.60, z: 1.015 },
+];
+
+// ================= game state =================
+let state = 'menu'; // menu | intro | aim | rolling | sweep | results
+let mode = 1;
+let simTime = 0, tick = 0;
+let players = [];        // { frames: [[..],..], name }
+let cur = 0, frameIdx = 0, throwIdx = 0;
+let pins = [];           // { up, fallT, dir }
+let ball = null;         // { z, laneX, curve, speed, gutter, rolled }
+let aimX = 0;            // -1..1
+let introT = 0, sweepT = 0, banner = null, bannerT = 0;
+let holdReplay = 0, holdMode = 0;
+let confetti = [];
+let handPt = null;       // {x, y} screen coords of tracked hand
+let lastHands = [];      // for swing detection: {x, y, t}
+
+function resetPins() { pins = PIN_SPOTS.map(() => ({ up: true, fallT: 0, dir: 1 })); }
+function standingCount() { return pins.filter(p => p.up).length; }
+
+function newGame() {
+  players = Array.from({length: mode}, (_, i) => ({ frames: [], name: 'P' + (i+1) }));
+  cur = 0; frameIdx = 0; throwIdx = 0;
+  confetti = []; banner = null;
+  resetPins();
+  startTurn();
+}
+
+function startTurn() {
+  state = 'intro'; introT = 1.4;
+  aimX = 0;
+  sfx.beep();
+}
+
+function beginAim() { state = 'aim'; }
+
+function throwBall(laneX, curve, power) {
+  state = 'rolling';
+  ball = { z: 0, laneX: clamp(laneX, -1.05, 1.05), curve: clamp(curve, -0.9, 0.9),
+           speed: clamp(power, 0.55, 1.25), gutter: false, hist: [] };
+  sfx.release();
+  rollSound(true);
+}
+
+// ---- pin physics (arcade-flavored chain knockdown) ----
+function evaluatePinHits() {
+  // ball crosses each pin's z; knock pins near its lane path, with chain reactions
+  let knockedNow = 0;
+  const hitQueue = [];
+  for (let i = 0; i < PIN_SPOTS.length; i++) {
+    const spot = PIN_SPOTS[i], pin = pins[i];
+    if (!pin.up || ball.z < spot.z - 0.015) continue;
+    if (Math.abs(ball.laneX - spot.x) < 0.24 + ball.speed * 0.05) {
+      hitQueue.push([i, 1]); // full energy from ball
+    }
+  }
+  while (hitQueue.length) {
+    const [i, energy] = hitQueue.shift();
+    const pin = pins[i];
+    if (!pin.up) continue;
+    pin.up = false; pin.fallT = 0.001;
+    pin.dir = Math.sign(PIN_SPOTS[i].x - ball.laneX + rand(-0.2, 0.2)) || 1;
+    knockedNow++;
+    // chain: shove neighbors behind/beside
+    for (let j = 0; j < PIN_SPOTS.length; j++) {
+      if (!pins[j].up || j === i) continue;
+      const dx = Math.abs(PIN_SPOTS[j].x - PIN_SPOTS[i].x);
+      const dz = PIN_SPOTS[j].z - PIN_SPOTS[i].z;
+      if (dz >= -0.001 && dz < 0.06 && dx < 0.45) {
+        const p = 0.62 * energy * (1 - dx);
+        if (Math.random() < p) hitQueue.push([j, energy * 0.72]);
+      }
+    }
+    // slight ball deflection
+    ball.laneX += rand(-0.04, 0.04);
+  }
+  return knockedNow;
+}
+
+// ---- classic 10-frame scoring ----
+function flatAfter(frames, i) {
+  const out = [];
+  for (let k = i + 1; k < frames.length; k++) for (const t of frames[k] || []) out.push(t);
+  return out;
+}
+function calcTotals(frames) {
+  let total = 0;
+  const out = [];
+  for (let i = 0; i < 10; i++) {
+    const f = frames[i];
+    if (!f || f[0] === undefined) { out.push(null); continue; }
+    if (i < 9) {
+      const isStrike = f[0] === 10;
+      const isSpare = !isStrike && f.length >= 2 && f[0] + f[1] === 10;
+      const next = flatAfter(frames, i);
+      let val = null;
+      if (isStrike) { if (next.length >= 2) val = 10 + next[0] + next[1]; }
+      else if (isSpare) { if (next.length >= 1) val = 10 + next[0]; }
+      else if (f.length >= 2) val = f[0] + f[1];
+      if (val === null) { out.push(null); continue; }
+      total += val; out.push(total);
+    } else {
+      const need = (f[0] === 10 || (f.length >= 2 && f[0] + f[1] === 10)) ? 3 : 2;
+      if (f.length >= need) { total += f.reduce((a,b) => a+b, 0); out.push(total); }
+      else out.push(null);
+    }
+  }
+  return out;
+}
+function frameDone(f, isTenth) {
+  if (!f) return false;
+  if (!isTenth) return f[0] === 10 || f.length >= 2;
+  const need = (f[0] === 10 || (f.length >= 2 && f[0] + f[1] === 10)) ? 3 : 2;
+  return f.length >= need;
+}
+
+function showBanner(str, col) { banner = { str, col }; bannerT = 1.6; }
+
+function afterThrow(knocked) {
+  const P = players[cur];
+  P.frames[frameIdx] = P.frames[frameIdx] || [];
+  const f = P.frames[frameIdx];
+  f.push(knocked);
+  const tenth = frameIdx === 9;
+
+  const strike = knocked === 10 && (standingCount() === 0) && (f.length === 1 || tenth);
+  const spare = !strike && standingCount() === 0 && f.length >= 2;
+  if (knocked === 10 && f.length === 1) { showBanner('STRIKE! 💥', '#ffab40'); sfx.strike(); spawnConfetti(60); }
+  else if (spare && knocked > 0) { showBanner('SPARE! ✨', '#7dffb0'); sfx.spare(); spawnConfetti(30); }
+  else if (knocked === 0) { showBanner(ball && ball.gutter ? 'GUTTER 😅' : 'MISS…', '#ff9d9d'); sfx.gutter(); }
+
+  // what happens next
+  if (!tenth) {
+    if (f[0] === 10 || f.length >= 2) nextTurn();
+    else throwIdx = 1;            // second ball at the leftovers
+  } else {
+    // 10th frame: strikes/spares earn extra balls on fresh pins
+    if (standingCount() === 0) resetPins();
+    if (frameDone(f, true)) nextTurn();
+    else throwIdx = f.length;
+  }
+}
+
+function nextTurn() {
+  throwIdx = 0;
+  if (cur < mode - 1) { cur++; }
+  else {
+    cur = 0;
+    frameIdx++;
+    if (frameIdx >= 10) { endGame(); return; }
+  }
+  resetPins();
+  startTurn();
+}
+
+function endGame() {
+  state = 'results';
+  holdReplay = 0; holdMode = 0;
+  spawnConfetti(140);
+  sfx.strike();
+}
+
+function spawnConfetti(n) {
+  for (let i = 0; i < n; i++)
+    confetti.push({ x: Math.random()*W, y: -rand(0, H*0.3), vy: rand(90, 230)*S,
+                    sway: rand(0, Math.PI*2), c: ['#ffd23d','#59b7ff','#ff6d87','#8ee05f','#c77bd9'][i%5],
+                    sz: rand(5, 10)*S, life: 5 });
+}
+
+// ================= body tracking =================
+let posesCount = 0;
+function readPoses(lms) {
+  posesCount = lms.length;
+  const prev = handPt;
+  handPt = null;
+  if (!lms.length) return;
+  const m = (() => { const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+    const sc = Math.max(W/vw, H/vh); const dw = vw*sc, dh = vh*sc;
+    return { dw, dh, ox: (W-dw)/2, oy: (H-dh)/2 }; })();
+  const mx = (nx) => W - (m.ox + nx*m.dw);
+  const my = (ny) => m.oy + ny*m.dh;
+  const lm = lms[0]; // the bowler up front
+  // ONLY the chosen bowling hand is tracked — no mid-swing hand switching
+  const [wrist, pinky, index] = cfg.hand === 'left' ? [15, 17, 19] : [16, 18, 20];
+  const v = lm[wrist].visibility ?? 1;
+  if (v < 0.4) return;
+  const nx = (mx(lm[pinky].x) + mx(lm[index].x)) / 2;
+  const ny = (my(lm[pinky].y) + my(lm[index].y)) / 2;
+  // light smoothing kills the jitter without adding lag to the swing
+  handPt = prev ? { x: lerp(prev.x, nx, 0.55), y: lerp(prev.y, ny, 0.55) } : { x: nx, y: ny };
+}
+
+// release detection: a quick upward WRIST FLICK is all it takes
+function detectSwing() {
+  if (!handPt) { lastHands = []; return null; }
+  lastHands.push({ x: handPt.x, y: handPt.y, t: simTime });
+  while (lastHands.length && simTime - lastHands[0].t > 0.22) lastHands.shift();
+  if (lastHands.length < 2) return null;
+  const a = lastHands[0], b = lastHands[lastHands.length-1];
+  const dt2 = b.t - a.t;
+  if (dt2 <= 0.04) return null;
+  const vy = (b.y - a.y) / dt2;   // px/s, negative = up
+  const vx = (b.x - a.x) / dt2;
+  if (vy < -650*S) {
+    return { power: clamp(-vy / (1500*S), 0.6, 1.25), curve: clamp(vx / (2200*S), -0.9, 0.9) };
+  }
+  return null;
+}
+
+// ================= update =================
+const keys = new Set();
+let spaceHeld = 0;
+window.addEventListener('keydown', e => {
+  if (['Space','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+  keys.add(e.code);
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space' && state === 'aim' && spaceHeld > 0) {
+    throwBall(aimX, keys.has('KeyA') ? -0.4 : keys.has('KeyZ') ? 0.4 : 0, clamp(0.55 + spaceHeld*0.5, 0.55, 1.25));
+    spaceHeld = 0;
+  }
+  keys.delete(e.code);
+});
+
+function update(dt) {
+  tick++; simTime += dt;
+  bannerT = Math.max(0, bannerT - dt);
+
+  if (state === 'intro') {
+    introT -= dt;
+    if (introT <= 0) beginAim();
+  }
+
+  if (state === 'aim') {
+    if (handPt) aimX = lerp(aimX, clamp((handPt.x - CX()) / (W*0.24), -1, 1), 0.25);
+    if (keys.has('ArrowLeft')) aimX = clamp(aimX - dt*1.6, -1, 1);
+    if (keys.has('ArrowRight')) aimX = clamp(aimX + dt*1.6, -1, 1);
+    if (keys.has('Space')) spaceHeld += dt;
+    const swing = detectSwing();
+    if (swing) throwBall(aimX, swing.curve, swing.power);
+  } else lastHands = [];
+
+  if (state === 'rolling' && ball) {
+    const dur = lerp(2.4, 1.35, (ball.speed - 0.55) / 0.7);
+    ball.z += dt / dur;
+    // hook kicks in down-lane
+    if (!ball.gutter) {
+      ball.laneX += ball.curve * dt * (0.25 + ball.z * 1.1);
+      if (Math.abs(ball.laneX) > 0.98 && ball.z < 0.9) { ball.gutter = true; ball.laneX = Math.sign(ball.laneX) * 1.12; sfx.gutter(); }
+    }
+    ball.hist.push({ z: ball.z, laneX: ball.laneX });
+    if (ball.hist.length > 14) ball.hist.shift();
+    if (!ball.gutter) {
+      const n = evaluatePinHits();
+      if (n > 0) { sfx.crash(n); ball.knocked = (ball.knocked || 0) + n; }
+    }
+    if (ball.z >= 1.06) {
+      rollSound(false);
+      state = 'sweep'; sweepT = 1.3;
+    }
+  }
+
+  if (state === 'sweep') {
+    sweepT -= dt;
+    if (sweepT <= 0) {
+      const knocked = ball ? (ball.knocked || 0) : 0;
+      ball = null;
+      afterThrow(knocked);
+      if (state === 'sweep') state = 'aim'; // same player's next ball
+    }
+  }
+
+  if (state === 'results') {
+    const rc = { x: W/2, y: H*0.66, r: 74*S };
+    const mc = { x: W/2, y: H*0.85, r: 54*S };
+    let tR = false, tM = false;
+    if (handPt) {
+      if (Math.hypot(handPt.x - rc.x, handPt.y - rc.y) < rc.r + 34*S) tR = true;
+      if (Math.hypot(handPt.x - mc.x, handPt.y - mc.y) < mc.r + 34*S) tM = true;
+    }
+    holdReplay = tR ? holdReplay + dt : 0;
+    holdMode = tM ? holdMode + dt : 0;
+    if (holdReplay > 1.2) newGame();
+    else if (holdMode > 1.2) { mode = mode === 1 ? 2 : 1; newGame(); }
+  }
+
+  for (const p of pins) if (!p.up && p.fallT > 0 && p.fallT < 1) p.fallT = Math.min(1, p.fallT + dt*2.4);
+
+  for (let i = confetti.length-1; i >= 0; i--) {
+    const c = confetti[i];
+    c.y += c.vy*dt; c.sway += dt*4; c.x += Math.sin(c.sway)*40*S*dt; c.life -= dt;
+    if (c.y > H + 20 || c.life <= 0) confetti.splice(i, 1);
+  }
+}
+
+// ================= drawing =================
+function drawScene() {
+  // dark ceiling with rows of recessed can lights
+  const ceil = ctx.createLinearGradient(0, 0, 0, H*0.13);
+  ceil.addColorStop(0, '#141019'); ceil.addColorStop(1, '#1e1720');
+  ctx.fillStyle = ceil; ctx.fillRect(0, 0, W, H*0.13);
+  for (let r = 0; r < 2; r++) {
+    const ly = H*(0.035 + r*0.055), n = 7 - r*2, sc2 = 1 - r*0.35;
+    for (let i = 0; i < n; i++) {
+      const lx = W*(i + 0.5)/n;
+      const lg2 = ctx.createRadialGradient(lx, ly, 1, lx, ly, 46*S*sc2);
+      lg2.addColorStop(0, 'rgba(255,236,200,0.85)');
+      lg2.addColorStop(0.3, 'rgba(255,220,170,0.25)');
+      lg2.addColorStop(1, 'rgba(255,220,170,0)');
+      ctx.fillStyle = lg2;
+      ctx.beginPath(); ctx.ellipse(lx, ly, 46*S*sc2, 16*S*sc2, 0, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#fff4dd';
+      ctx.beginPath(); ctx.ellipse(lx, ly, 13*S*sc2, 4.5*S*sc2, 0, 0, Math.PI*2); ctx.fill();
+    }
+  }
+  // warm dark back wall washed by neon
+  const wall = ctx.createLinearGradient(0, H*0.13, 0, H*0.345);
+  wall.addColorStop(0, '#2a1a20'); wall.addColorStop(0.65, '#3a2126'); wall.addColorStop(1, '#4a2a28');
+  ctx.fillStyle = wall; ctx.fillRect(0, H*0.13, W, H*0.22);
+  // neon script sign
+  ctx.save();
+  ctx.shadowColor = '#ff5e87'; ctx.shadowBlur = 26*S;
+  ctx.strokeStyle = '#ffd9e4'; ctx.lineWidth = 2.5*S;
+  ctx.font = `italic bold ${Math.round(34*S)}px Georgia, serif`;
+  ctx.textAlign = 'center';
+  ctx.strokeText('Strike Alley', CX(), H*0.205);
+  ctx.fillStyle = '#ff9dbb';
+  ctx.fillText('Strike Alley', CX(), H*0.205);
+  ctx.shadowColor = '#ffab40'; ctx.shadowBlur = 18*S;
+  ctx.strokeStyle = 'rgba(255,214,140,0.9)'; ctx.lineWidth = 3*S;
+  ctx.beginPath(); ctx.moveTo(CX() - 120*S, H*0.225); ctx.quadraticCurveTo(CX(), H*0.245, CX() + 120*S, H*0.225); ctx.stroke();
+  ctx.restore();
+  ctx.textAlign = 'left';
+  // dark alley floor, then real wood side lanes converging beside ours
+  ctx.fillStyle = '#171310';
+  ctx.fillRect(0, H*0.335, W, H - H*0.335);
+  for (const sgn of [-1, 1]) {
+    const off0 = sgn * (laneHalf(0) * 2.35), off1 = sgn * (laneHalf(1) * 2.35);
+    const wg = ctx.createLinearGradient(0, laneY(1), 0, H);
+    wg.addColorStop(0, '#a8804e'); wg.addColorStop(1, '#c39a63');
+    ctx.fillStyle = wg;
+    ctx.beginPath();
+    ctx.moveTo(CX() + off0 - sgn*laneHalf(0), H);
+    ctx.lineTo(CX() + off1 - sgn*laneHalf(1), laneY(1) - 4*S);
+    ctx.lineTo(CX() + off1 + sgn*laneHalf(1), laneY(1) - 4*S);
+    ctx.lineTo(CX() + off0 + sgn*laneHalf(0), H);
+    ctx.closePath(); ctx.fill();
+  }
+
+  // gutters: rounded dark channels with light capping strips
+  for (const s of [-1, 1]) {
+    const gg2 = ctx.createLinearGradient(CX() + s*laneHalf(0), 0, CX() + s*(laneHalf(0) + 26*S), 0);
+    gg2.addColorStop(0, '#0e0e12'); gg2.addColorStop(0.5, '#383a44'); gg2.addColorStop(1, '#121318');
+    ctx.fillStyle = gg2;
+    ctx.beginPath();
+    ctx.moveTo(CX() + s*(laneHalf(0) + 26*S), H);
+    ctx.lineTo(CX() + s*(laneHalf(1) + 7*S), laneY(1) - 4*S);
+    ctx.lineTo(CX() + s*laneHalf(1), laneY(1) - 4*S);
+    ctx.lineTo(CX() + s*laneHalf(0), H);
+    ctx.closePath(); ctx.fill();
+    // division capping
+    ctx.strokeStyle = '#cfc6b8'; ctx.lineWidth = 3.5*S;
+    ctx.beginPath();
+    ctx.moveTo(CX() + s*(laneHalf(0) + 28*S), H);
+    ctx.lineTo(CX() + s*(laneHalf(1) + 8*S), laneY(1) - 4*S);
+    ctx.stroke();
+  }
+
+  // the lane: polished maple with alternating boards + oil pattern
+  const lg = ctx.createLinearGradient(0, laneY(1), 0, H);
+  lg.addColorStop(0, '#c69a5e'); lg.addColorStop(0.55, '#dcb279'); lg.addColorStop(1, '#e9c48d');
+  ctx.fillStyle = lg;
+  ctx.beginPath();
+  ctx.moveTo(CX() - laneHalf(0), H);
+  ctx.lineTo(CX() - laneHalf(1), laneY(1) - 4*S);
+  ctx.lineTo(CX() + laneHalf(1), laneY(1) - 4*S);
+  ctx.lineTo(CX() + laneHalf(0), H);
+  ctx.closePath(); ctx.fill();
+  // alternating board tints
+  for (let b = -6; b < 6; b++) {
+    if ((b + 60) % 2) continue;
+    ctx.fillStyle = 'rgba(140, 96, 46, 0.10)';
+    ctx.beginPath();
+    ctx.moveTo(CX() + (b/6)*laneHalf(0), H);
+    ctx.lineTo(CX() + (b/6)*laneHalf(1), laneY(1) - 4*S);
+    ctx.lineTo(CX() + ((b+1)/6)*laneHalf(1), laneY(1) - 4*S);
+    ctx.lineTo(CX() + ((b+1)/6)*laneHalf(0), H);
+    ctx.closePath(); ctx.fill();
+  }
+  // board seams
+  ctx.strokeStyle = 'rgba(112, 74, 34, 0.35)'; ctx.lineWidth = 1;
+  for (let b = -6; b <= 6; b++) {
+    ctx.beginPath();
+    ctx.moveTo(CX() + (b/6)*laneHalf(0), H);
+    ctx.lineTo(CX() + (b/6)*laneHalf(1), laneY(1) - 4*S);
+    ctx.stroke();
+  }
+  // glossy sheen down the lane + light pool near the pins
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(CX() - laneHalf(0), H);
+  ctx.lineTo(CX() - laneHalf(1), laneY(1) - 4*S);
+  ctx.lineTo(CX() + laneHalf(1), laneY(1) - 4*S);
+  ctx.lineTo(CX() + laneHalf(0), H);
+  ctx.closePath(); ctx.clip();
+  const sheen = ctx.createLinearGradient(CX() - laneHalf(0)*0.5, 0, CX() + laneHalf(0)*0.8, 0);
+  sheen.addColorStop(0, 'rgba(255,255,255,0)');
+  sheen.addColorStop(0.45, 'rgba(255,250,235,0.16)');
+  sheen.addColorStop(0.6, 'rgba(255,250,235,0.05)');
+  sheen.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = sheen;
+  ctx.fillRect(0, laneY(1), W, H);
+  const pool = ctx.createRadialGradient(CX(), laneY(0.97), 10, CX(), laneY(0.97), laneHalf(0.6));
+  pool.addColorStop(0, 'rgba(255,240,200,0.22)'); pool.addColorStop(1, 'rgba(255,240,200,0)');
+  ctx.fillStyle = pool;
+  ctx.fillRect(0, laneY(1), W, H*0.4);
+  ctx.restore();
+  // arrows on the lane
+  ctx.fillStyle = 'rgba(122, 82, 40, 0.55)';
+  for (const [ax, az] of [[-0.5, 0.28], [0, 0.32], [0.5, 0.28], [-0.25, 0.30], [0.25, 0.30]]) {
+    const x = CX() + ax*laneHalf(az), y = laneY(az), sc2 = laneScale(az);
+    ctx.beginPath();
+    ctx.moveTo(x, y - 14*S*sc2); ctx.lineTo(x - 6*S*sc2, y); ctx.lineTo(x + 6*S*sc2, y);
+    ctx.closePath(); ctx.fill();
+  }
+  // foul line + approach dots
+  ctx.strokeStyle = 'rgba(60, 38, 18, 0.5)'; ctx.lineWidth = 4*S;
+  ctx.beginPath(); ctx.moveTo(CX() - laneHalf(0.04), laneY(0.04)); ctx.lineTo(CX() + laneHalf(0.04), laneY(0.04)); ctx.stroke();
+  ctx.fillStyle = 'rgba(60, 38, 18, 0.4)';
+  for (const dx of [-0.5, -0.25, 0, 0.25, 0.5]) {
+    ctx.beginPath(); ctx.arc(CX() + dx*laneHalf(0.09), laneY(0.09), 4*S, 0, Math.PI*2); ctx.fill();
+  }
+
+  // masking unit above the pin deck
+  const muY = laneY(1) - 66*S, muH2 = 34*S;
+  const mu = ctx.createLinearGradient(0, muY, 0, muY + muH2);
+  mu.addColorStop(0, '#454b61'); mu.addColorStop(1, '#262a38');
+  ctx.fillStyle = mu;
+  ctx.fillRect(CX() - laneHalf(1) - 34*S, muY, laneHalf(1)*2 + 68*S, muH2);
+  // spotlight washes across the unit face
+  for (const fx of [CX() - laneHalf(1)*0.6, CX() + laneHalf(1)*0.6]) {
+    const sw2 = ctx.createRadialGradient(fx, muY + 4*S, 2, fx, muY + 4*S, 46*S);
+    sw2.addColorStop(0, 'rgba(255,235,200,0.35)'); sw2.addColorStop(1, 'rgba(255,235,200,0)');
+    ctx.fillStyle = sw2;
+    ctx.fillRect(CX() - laneHalf(1) - 34*S, muY, laneHalf(1)*2 + 68*S, muH2);
+  }
+  ctx.fillStyle = '#e8734a';
+  ctx.fillRect(CX() - laneHalf(1) - 34*S, muY + muH2 - 7*S, laneHalf(1)*2 + 68*S, 7*S);
+  // lane number plate on the masking unit
+  ctx.fillStyle = 'rgba(12, 14, 22, 0.75)';
+  ctx.beginPath(); ctx.roundRect(CX() - 26*S, laneY(1) - 62*S, 52*S, 24*S, 6*S); ctx.fill();
+  ctx.save();
+  ctx.shadowColor = '#ffe9a3'; ctx.shadowBlur = 10*S;
+  ctx.fillStyle = '#ffe9a3'; ctx.font = `bold ${Math.round(16*S)}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.fillText('• 7 •', CX(), laneY(1) - 44*S);
+  ctx.restore();
+  ctx.textAlign = 'left';
+  // potted plants on the machine ends
+  for (const px2 of [CX() - laneHalf(1) - 22*S, CX() + laneHalf(1) + 22*S]) {
+    ctx.fillStyle = '#b0552e';
+    ctx.beginPath(); ctx.moveTo(px2 - 10*S, laneY(1) - 66*S); ctx.lineTo(px2 + 10*S, laneY(1) - 66*S);
+    ctx.lineTo(px2 + 7*S, laneY(1) - 82*S); ctx.lineTo(px2 - 7*S, laneY(1) - 82*S); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#3f8c3f';
+    for (const [lx, ly, lr] of [[-6, -90, 7], [6, -92, 8], [0, -98, 8], [-9, -84, 5], [9, -85, 5]]) {
+      ctx.beginPath(); ctx.arc(px2 + lx*S, laneY(1) + ly*S, lr*S, 0, Math.PI*2); ctx.fill();
+    }
+  }
+  // dark pin deck opening with a warm spotlight on the pins
+  ctx.fillStyle = '#0c0806';
+  ctx.fillRect(CX() - laneHalf(1) - 6*S, laneY(1) - 30*S, laneHalf(1)*2 + 12*S, 30*S);
+  const spot = ctx.createRadialGradient(CX(), laneY(1) - 10*S, 2, CX(), laneY(1) - 10*S, laneHalf(1)*1.15);
+  spot.addColorStop(0, 'rgba(255,238,205,0.35)');
+  spot.addColorStop(1, 'rgba(255,238,205,0)');
+  ctx.fillStyle = spot;
+  ctx.fillRect(CX() - laneHalf(1) - 6*S, laneY(1) - 30*S, laneHalf(1)*2 + 12*S, 30*S);
+  // sweep bar during sweep
+  if (state === 'sweep') {
+    const p = 1 - Math.max(0, sweepT - 0.5) / 0.8;
+    ctx.fillStyle = '#3d434f';
+    ctx.fillRect(CX() - laneHalf(1) - 6*S, laneY(1) - 30*S + p*24*S, laneHalf(1)*2 + 12*S, 8*S);
+  }
+}
+
+function drawPin(i) {
+  const spot = PIN_SPOTS[i], pin = pins[i];
+  const x = CX() + spot.x * laneHalf(spot.z) * 0.82;
+  const y = laneY(Math.min(spot.z, 1)) - 2*S;
+  const sc = laneScale(Math.min(spot.z, 1)) * 1.05;
+  ctx.save();
+  ctx.translate(x, y);
+  if (!pin.up) {
+    if (pin.fallT >= 1) { ctx.restore(); return; }  // swept away
+    ctx.rotate(pin.dir * pin.fallT * 1.6);
+    ctx.translate(pin.dir * pin.fallT * 18*S*sc, -pin.fallT * 6*S*sc);
+    ctx.globalAlpha = 1 - pin.fallT * 0.4;
+  }
+  const h = 46*S*sc, w2 = 15*S*sc;
+  const pinPath = () => {
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(-w2, -h*0.1, -w2*0.9, -h*0.55, -w2*0.42, -h*0.72);
+    ctx.bezierCurveTo(-w2*0.5, -h*0.92, w2*0.5, -h*0.92, w2*0.42, -h*0.72);
+    ctx.bezierCurveTo(w2*0.9, -h*0.55, w2, -h*0.1, 0, 0);
+    ctx.closePath();
+  };
+  const paint = () => {
+    if (cfg.pins === 'penguin') {
+      // our own chubby penguin pin
+      ctx.fillStyle = '#23262e'; pinPath(); ctx.fill();
+      ctx.fillStyle = '#f4f7fa';
+      ctx.beginPath(); ctx.ellipse(0, -h*0.30, w2*0.55, h*0.30, 0, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(-w2*0.24, -h*0.75, w2*0.17, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(w2*0.24, -h*0.75, w2*0.17, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#14161c';
+      ctx.beginPath(); ctx.arc(-w2*0.19, -h*0.74, w2*0.08, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(w2*0.29, -h*0.74, w2*0.08, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#ff9a3d';
+      ctx.beginPath(); ctx.moveTo(-w2*0.15, -h*0.68); ctx.lineTo(w2*0.15, -h*0.68); ctx.lineTo(0, -h*0.57); ctx.closePath(); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(-w2*0.35, -h*0.015, w2*0.28, h*0.045, 0, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(w2*0.35, -h*0.015, w2*0.28, h*0.045, 0, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#23262e';
+      ctx.beginPath(); ctx.ellipse(-w2*0.88, -h*0.38, w2*0.24, h*0.19, 0.5, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(w2*0.88, -h*0.38, w2*0.24, h*0.19, -0.5, 0, Math.PI*2); ctx.fill();
+    } else {
+      const bodyCol = { classic: '#f6f1e8', red: '#e33b4d', blue: '#2f80ff', gold: '#ffd23d' }[cfg.pins] || '#f6f1e8';
+      const stripe = cfg.pins === 'classic' ? '#e33b4d' : '#ffffff';
+      ctx.fillStyle = bodyCol; pinPath(); ctx.fill();
+      // glossy left-light sheen
+      ctx.save(); pinPath(); ctx.clip();
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.beginPath(); ctx.ellipse(-w2*0.45, -h*0.45, w2*0.35, h*0.42, 0.1, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = 'rgba(0,0,0,0.12)';
+      ctx.beginPath(); ctx.ellipse(w2*0.55, -h*0.4, w2*0.4, h*0.45, -0.1, 0, Math.PI*2); ctx.fill();
+      ctx.restore();
+      ctx.strokeStyle = stripe; ctx.lineWidth = 3.2*S*sc;
+      ctx.beginPath(); ctx.moveTo(-w2*0.44, -h*0.66); ctx.quadraticCurveTo(0, -h*0.62, w2*0.44, -h*0.66); ctx.stroke();
+      ctx.lineWidth = 1.8*S*sc;
+      ctx.beginPath(); ctx.moveTo(-w2*0.46, -h*0.58); ctx.quadraticCurveTo(0, -h*0.54, w2*0.46, -h*0.58); ctx.stroke();
+    }
+  };
+  paint();
+  // lane reflection under standing pins
+  if (pin.up) {
+    ctx.save();
+    ctx.scale(1, -0.38);
+    ctx.globalAlpha = 0.12;
+    paint();
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+function drawBall() {
+  if (!ball) return;
+  const z = clamp(ball.z, 0, 1.02);
+  const half = laneHalf(z);
+  const gx = ball.gutter ? Math.sign(ball.laneX) * (half + 16*S*laneScale(z)) : ball.laneX * half * 0.9;
+  const x = CX() + gx;
+  const y = laneY(z) + (ball.gutter ? 6*S : 0);
+  const r = lerp(40*S, 9*S, persp(z));
+  // trail
+  for (let i = 0; i < ball.hist.length; i++) {
+    const hpt = ball.hist[i];
+    const hz = clamp(hpt.z, 0, 1);
+    const hx = CX() + (ball.gutter && hpt.z > 0.4 ? Math.sign(hpt.laneX)*(laneHalf(hz)+16*S*laneScale(hz)) : hpt.laneX * laneHalf(hz) * 0.9);
+    ctx.globalAlpha = (i / ball.hist.length) * 0.25;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(hx, laneY(hz), lerp(40*S, 9*S, persp(hz)) * 0.8, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath(); ctx.ellipse(x, y + r*0.35, r*0.95, r*0.3, 0, 0, Math.PI*2); ctx.fill();
+  // ball
+  const g = ctx.createRadialGradient(x - r*0.3, y - r*0.4, r*0.15, x, y, r);
+  g.addColorStop(0, '#ffffff'); g.addColorStop(0.25, cfg.ball); g.addColorStop(1, shade(cfg.ball));
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+  // finger holes
+  const spin = simTime * 9;
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  for (let k = 0; k < 3; k++) {
+    const a = spin + k*0.5;
+    ctx.beginPath();
+    ctx.arc(x + Math.cos(a)*r*0.35, y + Math.sin(a)*r*0.35, r*0.09, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+function shade(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return `rgb(${r*0.45|0},${g*0.45|0},${b*0.45|0})`;
+}
+
+function drawAim() {
+  if (state !== 'aim') return;
+  const x0 = CX() + aimX * laneHalf(0) * 0.9;
+  // dotted guide
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+  ctx.lineWidth = 3*S; ctx.setLineDash([10*S, 12*S]);
+  ctx.beginPath();
+  ctx.moveTo(x0, laneY(0));
+  ctx.lineTo(CX() + aimX * laneHalf(0.94) * 0.9, laneY(0.94));
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // the waiting ball
+  const r = 40*S;
+  const g = ctx.createRadialGradient(x0 - r*0.3, laneY(0) - r*0.4, r*0.15, x0, laneY(0), r);
+  g.addColorStop(0, '#ffffff'); g.addColorStop(0.25, cfg.ball); g.addColorStop(1, shade(cfg.ball));
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x0, laneY(0), r, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  for (const [dx, dy] of [[-0.15, -0.3], [0.12, -0.32], [0, -0.12]]) {
+    ctx.beginPath(); ctx.arc(x0 + dx*r, laneY(0) + dy*r, r*0.09, 0, Math.PI*2); ctx.fill();
+  }
+  // swing hint
+  ctx.fillStyle = 'rgba(255,242,224,0.85)'; ctx.font = `600 ${Math.round(17*S)}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.fillText('move hand to aim · flick your wrist UP to bowl!', CX(), H - 26*S);
+  ctx.textAlign = 'left';
+  // hand cursor
+  if (handPt) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = 3*S;
+    ctx.beginPath(); ctx.arc(handPt.x, handPt.y, 16*S, 0, Math.PI*2); ctx.stroke();
+  }
+}
+
+// ---- scoresheet ribbon (sliding 5-frame window like a real overlay) ----
+function drawScoresheet() {
+  if (state === 'menu') return;
+  const P = players[cur];
+  const totals = calcTotals(P.frames);
+  const start = clamp(frameIdx - 2, 0, 5);
+  const cols = 5, cw = 74*S, chH = 24*S, x0 = W/2 - (cols*cw)/2 + 40*S, y0 = 16*S;
+
+  // player cam circle sits to the left of the sheet
+  drawCamCircle(x0 - 52*S, y0 + 34*S, 36*S);
+
+  for (let c = 0; c < cols; c++) {
+    const fi = start + c;
+    const x = x0 + c*cw;
+    const active = fi === frameIdx;
+    // header
+    ctx.fillStyle = active ? '#ffab40' : '#f6e7d2';
+    ctx.fillRect(x, y0, cw - 2, chH);
+    ctx.fillStyle = active ? '#fff' : '#8a5a28';
+    ctx.font = `bold ${Math.round(15*S)}px sans-serif`; ctx.textAlign = 'center';
+    ctx.fillText(fi + 1, x + cw/2, y0 + 17*S);
+    // marks row
+    ctx.fillStyle = 'rgba(255, 248, 238, 0.95)';
+    ctx.fillRect(x, y0 + chH, cw - 2, chH);
+    const f = P.frames[fi] || [];
+    const marks = f.map((t, ti) =>
+      t === 10 && (ti === 0 || fi === 9) ? 'X'
+      : (ti >= 1 && f[ti-1] !== 10 && f[ti-1] + t === 10) ? '/'
+      : t === 0 ? '-' : String(t)).join(' ');
+    ctx.fillStyle = '#c2552f'; ctx.font = `600 ${Math.round(13*S)}px monospace`;
+    ctx.fillText(marks, x + cw/2, y0 + chH + 17*S);
+    // totals row
+    ctx.fillStyle = 'rgba(255, 240, 220, 0.92)';
+    ctx.fillRect(x, y0 + chH*2, cw - 2, chH);
+    ctx.fillStyle = '#5a3a18'; ctx.font = `bold ${Math.round(15*S)}px sans-serif`;
+    if (totals[fi] !== null && totals[fi] !== undefined) ctx.fillText(totals[fi], x + cw/2, y0 + chH*2 + 17*S);
+  }
+  ctx.textAlign = 'left';
+}
+
+function drawCamCircle(cx2, cy2, r) {
+  ctx.save();
+  ctx.strokeStyle = PCOL[cur]; ctx.lineWidth = 4*S;
+  ctx.beginPath(); ctx.arc(cx2, cy2, r, 0, Math.PI*2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx2, cy2, r - 2*S, 0, Math.PI*2); ctx.clip();
+  ctx.fillStyle = '#222';
+  ctx.fillRect(cx2 - r, cy2 - r, r*2, r*2);
+  if (video.readyState >= 2) {
+    const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+    const sc = (r*2) / Math.min(vw, vh);
+    ctx.translate(cx2 + (vw*sc)/2, cy2 - (vh*sc)/2);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0, vw*sc, vh*sc);
+  }
+  ctx.restore();
+  ctx.fillStyle = PCOL[cur];
+  ctx.beginPath(); ctx.roundRect(cx2 - 18*S, cy2 + r - 8*S, 36*S, 20*S, 8*S); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.round(13*S)}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.fillText(players[cur].name, cx2, cy2 + r + 7*S);
+  ctx.textAlign = 'left';
+}
+
+function drawHUD() {
+  if (banner && bannerT > 0) {
+    const a = Math.min(1, bannerT*2);
+    ctx.globalAlpha = a;
+    const rib = ctx.createLinearGradient(0, 0, W, 0);
+    rib.addColorStop(0, 'rgba(255,171,64,0.92)');
+    rib.addColorStop(0.5, 'rgba(255,94,135,0.92)');
+    rib.addColorStop(1, 'rgba(255,171,64,0.92)');
+    ctx.fillStyle = rib;
+    ctx.fillRect(0, H*0.42, W, 92*S);
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.fillRect(0, H*0.42, W, 4*S);
+    ctx.fillRect(0, H*0.42 + 88*S, W, 4*S);
+    ctx.font = `bold ${Math.round(64*S)}px sans-serif`; ctx.textAlign = 'center';
+    ctx.strokeStyle = 'rgba(90, 30, 10, 0.8)'; ctx.lineWidth = 8*S; ctx.lineJoin = 'round';
+    ctx.strokeText(banner.str, W/2, H*0.42 + 66*S);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(banner.str, W/2, H*0.42 + 66*S);
+    ctx.globalAlpha = 1; ctx.textAlign = 'left';
+  }
+
+  if (state === 'intro') {
+    ctx.fillStyle = 'rgba(20, 12, 6, 0.5)'; ctx.fillRect(0, H*0.4, W, 110*S);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = PCOL[cur]; ctx.font = `bold ${Math.round(46*S)}px sans-serif`;
+    ctx.fillText(players[cur].name + (mode === 2 ? ' — YOUR TURN' : ''), W/2, H*0.4 + 46*S);
+    ctx.fillStyle = '#fff2e0'; ctx.font = `600 ${Math.round(22*S)}px sans-serif`;
+    ctx.fillText('FRAME ' + (frameIdx + 1) + ' · BALL ' + (throwIdx + 1), W/2, H*0.4 + 84*S);
+    ctx.textAlign = 'left';
+  }
+
+  for (const c of confetti) { ctx.fillStyle = c.c; ctx.fillRect(c.x, c.y, c.sz, c.sz*0.6); }
+
+  if (state === 'results') {
+    ctx.fillStyle = 'rgba(16, 10, 6, 0.72)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffab40'; ctx.font = `bold ${Math.round(58*S)}px sans-serif`;
+    ctx.fillText('🎳 GAME OVER', W/2, H*0.18);
+    const finals = players.map(p => { const t = calcTotals(p.frames); return t[9] ?? 0; });
+    ctx.font = `bold ${Math.round(38*S)}px sans-serif`;
+    players.forEach((p, i) => {
+      ctx.fillStyle = PCOL[i];
+      ctx.fillText(p.name + ':  ' + finals[i], W/2, H*0.28 + i*52*S);
+    });
+    if (mode === 2) {
+      const winIdx = finals[0] === finals[1] ? -1 : finals[0] > finals[1] ? 0 : 1;
+      ctx.fillStyle = winIdx === -1 ? '#fff' : PCOL[winIdx];
+      ctx.font = `bold ${Math.round(48*S)}px sans-serif`;
+      ctx.fillText(winIdx === -1 ? "IT'S A TIE!" : `PLAYER ${winIdx+1} WINS! 🏆`, W/2, H*0.48);
+    } else {
+      ctx.fillStyle = finals[0] >= 200 ? '#ffd23d' : '#fff2e0';
+      ctx.font = `600 ${Math.round(24*S)}px sans-serif`;
+      ctx.fillText(finals[0] >= 200 ? '🌟 INCREDIBLE GAME! 🌟' : finals[0] >= 100 ? 'Nice bowling!' : 'Keep practicing!', W/2, H*0.46);
+    }
+    const circle = (cx2, cy2, r, hold, label, col) => {
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.beginPath(); ctx.arc(cx2, cy2, r, 0, Math.PI*2); ctx.fill();
+      ctx.strokeStyle = col; ctx.lineWidth = 8*S;
+      ctx.beginPath(); ctx.arc(cx2, cy2, r, -Math.PI/2, -Math.PI/2 + Math.PI*2*clamp(hold/1.2, 0, 1)); ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.round(r*0.3)}px sans-serif`;
+      ctx.fillText(label, cx2, cy2 + r*0.08);
+    };
+    circle(W/2, H*0.66, 74*S, holdReplay, '▶ PLAY AGAIN', '#8ee05f');
+    circle(W/2, H*0.85, 54*S, holdMode, mode === 1 ? '👥 2P' : '👤 1P', '#59b7ff');
+    ctx.font = `${Math.round(15*S)}px sans-serif`; ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText('hold your hand on a circle', W/2, H*0.945);
+    ctx.textAlign = 'left';
+    if (handPt) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 3*S;
+      ctx.beginPath(); ctx.arc(handPt.x, handPt.y, 16*S, 0, Math.PI*2); ctx.stroke();
+    }
+  }
+
+  ctx.fillStyle = 'rgba(255,242,224,0.55)'; ctx.font = `${Math.round(14*S)}px sans-serif`;
+  ctx.fillText(posesCount ? '🕴 tracking you' : '🕴 step back so the camera can see you', 20, H - 8*S);
+}
+
+function render() {
+  drawScene();
+  for (let i = PIN_SPOTS.length - 1; i >= 0; i--) drawPin(i);
+  drawBall();
+  drawAim();
+  // cinematic vignette
+  const vg = ctx.createRadialGradient(CX(), H*0.55, Math.min(W,H)*0.42, CX(), H*0.55, Math.max(W,H)*0.78);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(8,4,2,0.55)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  drawScoresheet();
+  drawHUD();
+}
+
+// ================= boot =================
+async function main() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    menuErr.textContent = 'Camera API unavailable — open http://localhost:8744/bowling.html (not file://).';
+    return;
+  }
+  const b1 = document.getElementById('btn1p'), b2 = document.getElementById('btn2p');
+  b1.disabled = b2.disabled = true; b1.textContent = '⏳ LOADING…';
+  const vision = await FilesetResolver.forVisionTasks(
+    "/vendor");
+  const opts = {
+    baseOptions: {
+      modelAssetPath: "apple-vision:pose",
+      delegate: "GPU" },
+    runningMode: "VIDEO", numPoses: 1 };
+  let landmarker;
+  try { landmarker = await PoseLandmarker.createFromOptions(vision, opts); }
+  catch { opts.baseOptions.delegate = "CPU"; landmarker = await PoseLandmarker.createFromOptions(vision, opts); }
+  b1.disabled = b2.disabled = false; b1.textContent = '👤 1 PLAYER';
+
+  const begin = async (m) => {
+    initAudio();
+    mode = m;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 960, height: 540 } });
+      video.srcObject = stream;
+      await new Promise(r => { video.onloadedmetadata = r; });
+      await video.play();
+    } catch (e) {
+      menuErr.textContent = e.name === 'NotAllowedError'
+        ? 'Camera denied — allow camera access for localhost, then reload.'
+        : 'Camera failed: ' + (e.message || e);
+      return;
+    }
+    menu.hidden = true;
+    newGame();
+
+    let lastVideoTime = -1, lastTs = performance.now();
+    function loop() {
+      const ts = performance.now();
+      const dt = Math.min(0.05, (ts - lastTs)/1000);
+      lastTs = ts;
+      if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        try { readPoses(landmarker.detectForVideo(video, ts).landmarks || []); } catch {}
+      }
+      update(dt);
+      render();
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  };
+  b1.onclick = () => begin(1);
+  b2.onclick = () => begin(2);
+}
+
+// debug hook: synchronous stepper driving the same code paths as the body
+window.__bowl = {
+  state: () => state, mode: () => mode, cur: () => cur, frame: () => frameIdx,
+  get pins(){ return pins; }, get players(){ return players; }, get ball(){ return ball; },
+  totals: (i) => calcTotals(players[i ?? 0].frames),
+  throwBall, calc: calcTotals,
+  // apply a throw result directly through the real scoring/turn pipeline
+  forceThrow(knocked) {
+    let n = 0;
+    for (const p of pins) { if (p.up && n < knocked) { p.up = false; p.fallT = 1; n++; } }
+    ball = { knocked: n, gutter: knocked === 0 };
+    state = 'sweep'; sweepT = 0.01;
+  },
+  hand(x, y) { handPt = x === null ? null : { x, y }; },
+  skipIntro() { if (state === 'intro') beginAim(); },
+  debug: () => ({ holdReplay, holdMode, handPt, state, W, H, S }),
+  newGame,
+  step(n = 1) { for (let i = 0; i < n; i++) update(1/60); render(); },
+};
+
+main().catch(err => { menuErr.textContent = 'Setup failed: ' + (err.message || err); console.error(err); });
+</script>
+</body>
+</html>

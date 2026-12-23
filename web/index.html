@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Hand Control</title>
+<style>
+  :root { --bg:#0b0e14; --card:rgba(255,255,255,0.06); --line:rgba(255,255,255,0.12); --accent:#7fd4ff; }
+  html,body { margin:0; background:var(--bg); color:#e8ecf4;
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif; }
+  .wrap { max-width:1040px; margin:0 auto; padding:28px 24px 40px; }
+  header { display:flex; align-items:center; gap:16px; margin-bottom:22px; }
+  h1 { font-size:26px; margin:0; letter-spacing:-0.3px; }
+  #pill { margin-left:auto; padding:8px 14px; border-radius:999px; background:var(--card);
+    border:1px solid var(--line); font-size:14px; }
+  #pill.on { color:#7dffb2; } #pill.off { color:#ffb35c; } #pill.err { color:#ff9d9d; }
+  h2 { font-size:12.5px; text-transform:uppercase; letter-spacing:1.2px; color:#8a93a6; margin:26px 0 10px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:12px; }
+  a.card { display:block; padding:16px; border-radius:14px; background:var(--card); border:1px solid var(--line);
+    color:inherit; text-decoration:none; transition:transform .12s, border-color .12s; }
+  a.card:hover { transform:translateY(-2px); border-color:var(--accent); }
+  a.card b { display:block; font-size:16px; margin-bottom:4px; }
+  a.card span { font-size:13px; color:#a9b2c4; }
+  ul { list-style:none; padding:0; margin:0; display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:8px; }
+  li { padding:9px 12px; background:var(--card); border-radius:10px; font-size:14px; }
+  li.warn { color:#ffb35c; font-size:13px; }
+  #stage { position:relative; width:min(640px,100%); aspect-ratio:4/3; border-radius:14px; overflow:hidden;
+    background:#000; border:1px solid var(--line); }
+  #stage video, #stage canvas { position:absolute; inset:0; width:100%; height:100%; transform:scaleX(-1); }
+  button { font:inherit; font-size:14px; color:#e8ecf4; background:var(--card); border:1px solid var(--line);
+    padding:9px 16px; border-radius:10px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  #pstatus { font-size:14px; color:#a9b2c4; margin:10px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>✋ Hand Control</h1>
+    <div id="pill">Checking app…</div>
+  </header>
+  <div style="color:#a9b2c4;font-size:14px;line-height:1.5">
+    Hand Control now lives in your <b>menu bar</b> (the ✋ at the top of the screen). Tracking runs on your Mac
+    with Apple's Vision framework — no Google, no internet. Turn gestures on/off, change settings and open games
+    from that menu. While a game or the preview below is open, Mac gestures pause so they don't fight.
+  </div>
+
+  <h2>Games</h2>
+  <div class="grid">
+    <a class="card" href="/lumen.html"><b>🌈 Lumen Rush</b><span>Steer with your body</span></a>
+    <a class="card" href="/bowling.html"><b>🎳 Bowling</b><span>Swing your arm, flick to release</span></a>
+    <a class="card" href="/wackamole.html"><b>🔨 Whack-A-Mole</b><span>Body tracking, 1–2 players</span></a>
+    <a class="card" href="/fruit-ninja.html"><b>🍉 Fruit Ninja</b><span>Slice with both hands</span></a>
+    <a class="card" href="/goalie.html"><b>🥅 Goalie</b><span>Block shots with your hands</span></a>
+    <a class="card" href="/repulsor.html"><b>💥 Repulsor Sim</b><span>Snap your hand open to fire</span></a>
+    <a class="card" href="/ironman.html"><b>🦾 City Assault</b><span>Iron Man hand blasts</span></a>
+    <a class="card" href="/orbs.html"><b>🔮 Orbs</b><span>Push and pinch glowing orbs</span></a>
+  </div>
+
+  <h2>Mac gestures (hold about ¾ sec, except swipes)</h2>
+  <ul>
+    <li>🤙 Shaka (thumb + pinky out), hold ½ sec → ARM. Gestures only work while armed; it disarms after an action or 8 s idle. Shaka again or ⌃⌥A disarms.</li>
+    <li>👉 Swipe right → minimize front window</li>
+    <li>👈 Swipe left → bring back last minimized window</li>
+    <li>✊ Fist → close front window (Chrome &amp; Safari protected)</li>
+    <li>☝️ 1 finger → open Safari</li>
+    <li>✌️ 2 fingers → open Chrome</li>
+    <li>🤟 3 fingers → open Grok Bot</li>
+    <li>🖐 4 fingers, thumb tucked → open Messages</li>
+    <li>🖐 Open hand = neutral (re-arms after a gesture)</li>
+    <li class="warn">⚠️ Fist closes whatever window is in front (except browsers). Each gesture can be switched off in the menu.</li>
+  </ul>
+
+  <h2>Tracking preview</h2>
+  <button id="previewBtn">▶ Start preview</button>
+  <div id="pstatus">See exactly what the tracker sees (dots = your hand's 21 points).</div>
+  <div id="stage" hidden><video id="video" autoplay playsinline muted></video><canvas id="overlay"></canvas></div>
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "/vendor/handtrack.js";
+const pill = document.getElementById('pill');
+
+async function refresh() {
+  try {
+    const s = await (await fetch('/status', { cache: 'no-store' })).json();
+    pill.className = s.enabled ? 'on' : 'off';
+    pill.textContent = s.enabled ? `● ${s.state}` : '○ Mac gestures off';
+  } catch { pill.className = 'err'; pill.textContent = '⚠️ Hand Control app not running'; }
+}
+refresh(); setInterval(refresh, 2000);
+
+const btn = document.getElementById('previewBtn'), pstatus = document.getElementById('pstatus');
+const stage = document.getElementById('stage'), video = document.getElementById('video');
+const overlay = document.getElementById('overlay'), ctx = overlay.getContext('2d');
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+let running = false, stream = null, tracker = null;
+
+btn.onclick = async () => {
+  if (running) {
+    running = false; stream?.getTracks().forEach(t => t.stop()); tracker?.close();
+    stage.hidden = true; btn.textContent = '▶ Start preview'; pstatus.textContent = 'Preview stopped.';
+    return;
+  }
+  try {
+    pstatus.textContent = 'Connecting to the on-device tracker…';
+    tracker = await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks('/vendor'),
+      { baseOptions: { modelAssetPath: 'apple-vision:hand' }, runningMode: 'VIDEO', numHands: 2 });
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+    video.srcObject = stream; await video.play();
+    stage.hidden = false; running = true; btn.textContent = '⏸ Stop preview';
+    pstatus.textContent = 'Show your hand to the camera.';
+    const loop = () => {
+      if (!running) return;
+      overlay.width = overlay.clientWidth; overlay.height = overlay.clientHeight;
+      const r = tracker.detectForVideo(video, performance.now());
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+      for (const lm of r.landmarks) {
+        const P = (p) => [p.x * overlay.width, p.y * overlay.height];
+        ctx.strokeStyle = 'rgba(127,212,255,0.9)'; ctx.lineWidth = 3;
+        for (const [a, b] of BONES) { ctx.beginPath(); ctx.moveTo(...P(lm[a])); ctx.lineTo(...P(lm[b])); ctx.stroke(); }
+        for (const [i, p] of lm.entries()) {
+          ctx.fillStyle = [4, 8, 12, 16, 20].includes(i) ? '#ffd23d' : '#00ffea';
+          ctx.beginPath(); ctx.arc(...P(p), i % 4 === 0 ? 6 : 4, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+      pstatus.textContent = r.landmarks.length ? `Tracking ${r.landmarks.length} hand${r.landmarks.length > 1 ? 's' : ''} on-device ✓` : 'Show your hand to the camera.';
+      requestAnimationFrame(loop);
+    };
+    loop();
+  } catch (e) {
+    pstatus.textContent = '⚠️ ' + (e.name === 'NotAllowedError' ? 'Camera blocked — allow camera for localhost in your browser.' : (e.message || e));
+  }
+};
+</script>
+</body>
+</html>

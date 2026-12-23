@@ -1,0 +1,753 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Lumen Rush</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#062b33;
+    font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  #game { position:fixed; inset:0; display:block; }
+  #video { display:none; }
+  .overlay {
+    position:fixed; inset:0; z-index:10; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:16px; text-align:center;
+    background:rgba(2,18,24,0.93); color:#eafcff;
+  }
+  .overlay h1 { margin:0; font-size:52px; color:#7dfce8; letter-spacing:6px;
+    text-shadow:0 0 30px rgba(125,252,232,0.9), 0 0 60px rgba(125,252,232,0.5); }
+  .overlay p { margin:0; max-width:560px; font-size:16px; line-height:1.6; color:#b8e6e0; }
+  .overlay .btnrow { display:flex; gap:16px; }
+  .overlay button {
+    font-size:20px; padding:15px 36px; border-radius:14px; border:3px solid #7dfce8;
+    background:rgba(125,252,232,0.12); color:#eafcff; cursor:pointer; font-family:inherit; font-weight:700;
+  }
+  .overlay button:hover { background:rgba(125,252,232,0.3); }
+  .overlay .err { color:#ff9d9d; white-space:pre-wrap; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<video id="video" autoplay playsinline muted></video>
+
+<div class="overlay" id="menu">
+  <h1>✨ LUMEN RUSH</h1>
+  <p>Ride the light! <b>Step or lean left and right</b> to steer your glow-orb down the
+     winding tunnel. 💎 Catch gems to build your streak · ⚡ weave around the light pillars
+     (they break your streak and slow you down) · the longer you ride, the faster it gets.
+     60 seconds — how far can you go?</p>
+  <p>👥 2 players = split screen, one racer each. Stand apart!</p>
+  <div class="btnrow">
+    <button id="btn1p">👤 1 PLAYER</button>
+    <button id="btn2p">👥 2 PLAYERS</button>
+  </div>
+  <p class="err" id="menuErr"></p>
+</div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "/vendor/handtrack.js";
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const video = document.getElementById('video');
+const menu = document.getElementById('menu');
+const menuErr = document.getElementById('menuErr');
+
+let W = 0, H = 0, S = 1;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  S = Math.min(W, H) / 800;
+}
+window.addEventListener('resize', resize);
+resize();
+
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+const lerp = (a,b,t) => a + (b-a)*t;
+const rand = (a,b) => a + Math.random()*(b-a);
+
+// ================= audio =================
+let actx = null;
+function initAudio(){ if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)(); }
+function tone(type, f0, f1, dur, vol, delay=0) {
+  if (!actx) return;
+  const t = actx.currentTime + delay;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type; o.frequency.setValueAtTime(f0, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30,f1), t+dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t+dur);
+  o.connect(g).connect(actx.destination); o.start(t); o.stop(t+dur+0.02);
+}
+function noise(dur, cutoff, vol) {
+  if (!actx) return;
+  const t = actx.currentTime;
+  const buf = actx.createBuffer(1, actx.sampleRate*dur, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i=0;i<d.length;i++) d[i] = (Math.random()*2-1)*(1-i/d.length);
+  const s = actx.createBufferSource(); s.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type='lowpass'; f.frequency.value = cutoff;
+  const g = actx.createGain(); g.gain.value = vol;
+  s.connect(f).connect(g).connect(actx.destination); s.start(t);
+}
+// calm music bed: sustained chord that gently re-voices with each color movement
+const PAD_CHORDS = [
+  [130.8, 196.0, 261.6, 392.0],   // warm — C
+  [110.0, 164.8, 220.0, 329.6],   // cool — Am
+  [123.5, 185.0, 246.9, 370.0],   // violet — Bm-ish
+];
+let padOscs = null;
+function startPad() {
+  if (!actx || padOscs) return;
+  padOscs = PAD_CHORDS[0].map((f, i) => {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = 'sine'; o.frequency.value = f;
+    g.gain.value = [0.028, 0.022, 0.017, 0.012][i];
+    o.connect(g).connect(actx.destination); o.start();
+    return o;
+  });
+}
+function padShift(idx) {
+  if (!padOscs || !actx) return;
+  const t = actx.currentTime;
+  PAD_CHORDS[idx].forEach((f, i) => padOscs[i].frequency.exponentialRampToValueAtTime(f, t + 2.5));
+}
+const sfx = {
+  gem:   (streak) => { tone('sine', 700 + streak*60, 1100 + streak*80, 0.14, 0.14); },
+  hit:   () => { noise(0.3, 350, 0.3); tone('sawtooth', 160, 60, 0.35, 0.18); },
+  whoosh:() => noise(0.15, 1600, 0.08),
+  level: () => { tone('sine', 523, 523, 0.12, 0.12); tone('sine', 784, 784, 0.25, 0.12, 0.1); },
+  beep:  () => tone('sine', 880, 880, 0.1, 0.12),
+  buzzer:() => { tone('sawtooth', 240, 170, 0.8, 0.2); },
+};
+
+// ================= game state =================
+const ROUND = 60;
+const PCOL = [[125, 252, 190], [220, 140, 255]];    // mint-green / violet orbs
+let state = 'menu'; // menu | countdown | play | results
+let mode = 1;
+let simTime = 0, tick = 0, cdT = 0, cdPrev = -1, timeLeft = ROUND;
+let best = +(localStorage.getItem('lumenBest') || 0);
+let newBest = false;
+let holdReplay = 0, holdMode = 0;
+let runners = [];   // per player world
+// three color movements, like the real thing: warm → cool → violet
+const MOVEMENT_HUES = [318, 168, 276];
+let movement = 0;
+let hueBase = MOVEMENT_HUES[0];
+
+// deterministic-ish spawn script so 2P halves get the SAME course
+function makeCourse(seed) {
+  let s = seed;
+  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  const items = [];
+  let d = 30;
+  while (d < 3000) {
+    if (rnd() < 0.58) {
+      items.push({ d, kind: 'rods', off: rnd()*1.5 - 0.75, w: 0.44 + rnd()*0.20,
+                   rods: Math.floor(3 + rnd()*2), rseed: Math.floor(rnd()*1e6) });
+      d += 16 + rnd()*12;
+    } else {
+      const off = rnd()*1.7 - 0.85, n = 2 + Math.floor(rnd()*3); // gems anywhere: floor, walls, ceiling
+      for (let k = 0; k < n; k++) items.push({ d: d + k*3.4, kind: 'gem', off: off + (rnd()-0.5)*0.2 });
+      d += 12 + n*3.4 + rnd()*10;
+    }
+  }
+  return items;
+}
+
+function pathX(d) { return Math.sin(d*0.030)*0.5 + Math.sin(d*0.011 + 2)*0.7; } // long, gentle sweeps
+
+function newGame() {
+  const seed = (Math.random()*1e9)>>>0;
+  runners = Array.from({length: mode}, (_, i) => ({
+    name: 'P' + (i+1),
+    dist: 0, speed: 14, score: 0, gems: 0, streak: 0,
+    x: 0,                       // steering offset (-1..1) around path center
+    inputX: 0,
+    course: makeCourse(seed),   // same course for both players
+    nextIdx: 0, live: [],       // items currently in view
+    hitFlash: 0, sparks: [], texts: [],
+  }));
+  timeLeft = ROUND;
+  holdReplay = 0; holdMode = 0; newBest = false;
+  cdT = 3.6; cdPrev = -1;
+  state = 'countdown';
+}
+
+function endRound() {
+  state = 'results';
+  sfx.buzzer();
+  if (mode === 1 && runners[0].score > best) { best = Math.round(runners[0].score); newBest = true; localStorage.setItem('lumenBest', best); }
+}
+
+// ================= body input =================
+let bodyX = [null, null];   // -1..1 per player
+let posesCount = 0;
+function readPoses(lms) {
+  posesCount = lms.length;
+  const m = (() => { const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+    const sc = Math.max(W/vw, H/vh); const dw = vw*sc, dh = vh*sc;
+    return { dw, dh, ox: (W-dw)/2 }; })();
+  const mx = (nx) => W - (m.ox + nx*m.dw);
+  // hip midpoint steers; sorted left->right on screen for P1/P2
+  const pts = lms.map(lm => (mx(lm[23].x) + mx(lm[24].x)) / 2).sort((a, b) => a - b);
+  bodyX = [null, null];
+  if (mode === 1) {
+    if (pts.length) bodyX[0] = clamp((pts[0] - W/2) / (W*0.22), -1, 1);
+  } else {
+    // each player steers within their own half
+    for (const px of pts) {
+      if (px < W/2) bodyX[0] = clamp((px - W*0.25) / (W*0.14), -1, 1);
+      else bodyX[1] = clamp((px - W*0.75) / (W*0.14), -1, 1);
+    }
+  }
+}
+
+// keyboard fallback (P1 only)
+const keys = new Set();
+window.addEventListener('keydown', e => { if (e.code.startsWith('Arrow')) e.preventDefault(); keys.add(e.code); });
+window.addEventListener('keyup', e => keys.delete(e.code));
+
+// ================= update =================
+function update(dt) {
+  tick++; simTime += dt;
+  // movement changes every ~20s of the run; hue crossfades toward it
+  const mIdx = state === 'play' ? Math.floor(clamp(ROUND - timeLeft, 0, ROUND - 0.01) / 20) % 3 : movement;
+  if (mIdx !== movement) { movement = mIdx; padShift(movement); }
+  const targetHue = MOVEMENT_HUES[movement];
+  const dh = ((targetHue - hueBase + 540) % 360) - 180;
+  hueBase += dh * Math.min(1, dt * 1.1);
+
+  if (state === 'countdown') {
+    cdT -= dt;
+    const n = Math.ceil(Math.max(0, cdT - 0.6));
+    if (n !== cdPrev) { cdPrev = n; n > 0 ? sfx.beep() : sfx.level(); }
+    if (cdT <= 0) state = 'play';
+  }
+
+  if (state === 'play') {
+    timeLeft -= dt;
+    if (timeLeft <= 0) { timeLeft = 0; endRound(); }
+  }
+
+  runners.forEach((R, pi) => {
+    // steering
+    let target = bodyX[pi];
+    if (pi === 0) {
+      if (keys.has('ArrowLeft')) target = -1;
+      else if (keys.has('ArrowRight')) target = 1;
+    }
+    if (target !== null && target !== undefined) R.inputX = target;
+    // R.x is your angle around the tube / π: 0 = floor · ±0.5 = walls · ±1 = ceiling
+    R.x = lerp(R.x, R.inputX, 1 - Math.pow(0.0018, dt));
+    R.x = clamp(R.x, -1.05, 1.05);
+
+    // drifting dust — becomes rushing speed-streaks as you accelerate
+    if (!R.dust) R.dust = Array.from({length: 46}, () => ({ a: Math.random()*Math.PI*2, z: Math.random() }));
+    for (const p of R.dust) {
+      p.z += (0.05 + R.speed*0.010) * dt;
+      if (p.z > 1.15) { p.a = Math.random()*Math.PI*2; p.z = 0.04; }
+    }
+
+    if (state !== 'play') return;
+
+    // speed builds over the run; hits knock it back
+    R.speed = Math.min(R.speed + dt*0.55, 34);
+    R.dist += R.speed * dt;
+    R.score += R.speed * dt * 1.6;
+    R.hitFlash = Math.max(0, R.hitFlash - dt*2);
+
+    // bring course items into the live window
+    const AHEAD = 55;
+    while (R.nextIdx < R.course.length && R.course[R.nextIdx].d < R.dist + AHEAD) {
+      R.live.push({ ...R.course[R.nextIdx], done: false });
+      R.nextIdx++;
+    }
+    for (let i = R.live.length - 1; i >= 0; i--) {
+      const it = R.live[i];
+      const rel = it.d - R.dist;
+      if (rel < -3) { R.live.splice(i, 1); continue; }
+      if (!it.done && rel < 5.5) {   // resolves exactly at the orb's visual depth
+        it.done = true;
+        if (it.kind === 'gem') {
+          let dphi = Math.abs(it.off - R.x) * Math.PI;
+          dphi = Math.min(dphi, Math.PI*2 - dphi);
+          if (dphi < 0.42) {
+            it.got = true;
+            R.streak++; R.gems++;
+            R.score += 50 * Math.min(R.streak, 5);
+            sfx.gem(Math.min(R.streak, 6));
+            R.texts.push({ str: '+' + 50*Math.min(R.streak, 5) + (R.streak > 1 ? '  🔥x' + R.streak : ''), t: 1 });
+            for (let k = 0; k < 12; k++) R.sparks.push({ a: rand(0, Math.PI*2), sp: rand(60, 240)*S, life: 1, x: 0, y: 0 });
+          }
+        } else {
+          // pillars are floor-to-ceiling chords: what matters is your HORIZONTAL
+          // position in the tube (sin of your angle) vs the pillar's position
+          if (Math.abs(Math.sin(R.x * Math.PI) - it.off) < it.w * 0.5) {
+            it.hit = true;
+            R.speed = Math.max(11, R.speed * 0.55);
+            R.streak = 0;
+            R.hitFlash = 1;
+            sfx.hit();
+            R.texts.push({ str: '💥 OOF', t: 1 });
+          } else {
+            R.score += 15;
+            sfx.whoosh();
+          }
+        }
+      }
+    }
+    for (let i = R.sparks.length-1; i >= 0; i--) {
+      const p = R.sparks[i];
+      p.x += Math.cos(p.a)*p.sp*dt; p.y += Math.sin(p.a)*p.sp*dt - 60*S*dt;
+      p.life -= dt*1.6;
+      if (p.life <= 0) R.sparks.splice(i, 1);
+    }
+    for (let i = R.texts.length-1; i >= 0; i--) {
+      R.texts[i].t -= dt;
+      if (R.texts[i].t <= 0) R.texts.splice(i, 1);
+    }
+  });
+
+  if (state === 'results') {
+    // hold circles (either player's body can drive them via x position: use screen thirds)
+    const rc = { x: W/2, y: H*0.64, r: 74*S };
+    const mc = { x: W/2, y: H*0.84, r: 54*S };
+    // reuse pose hips as pointer: middle third = replay hold, no pointer = nothing
+    let tR = false, tM = false;
+    if (handCursor) {
+      if (Math.hypot(handCursor.x - rc.x, handCursor.y - rc.y) < rc.r + 34*S) tR = true;
+      if (Math.hypot(handCursor.x - mc.x, handCursor.y - mc.y) < mc.r + 34*S) tM = true;
+    }
+    holdReplay = tR ? holdReplay + dt : 0;
+    holdMode = tM ? holdMode + dt : 0;
+    if (holdReplay > 1.2) newGame();
+    else if (holdMode > 1.2) { mode = mode === 1 ? 2 : 1; newGame(); }
+  }
+}
+
+// results pointer: a visible wrist drives a cursor
+let handCursor = null;
+function readHandCursor(lms) {
+  handCursor = null;
+  if (!lms.length) return;
+  const m = (() => { const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+    const sc = Math.max(W/vw, H/vh); const dw = vw*sc, dh = vh*sc;
+    return { dw, dh, ox: (W-dw)/2, oy: (H-dh)/2 }; })();
+  const lm = lms[0];
+  for (const wr of [16, 15]) {
+    if ((lm[wr].visibility ?? 1) > 0.4) {
+      handCursor = { x: W - (m.ox + lm[wr].x*m.dw), y: m.oy + lm[wr].y*m.dh };
+      return;
+    }
+  }
+}
+
+// ================= drawing =================
+function drawRunner(R, pi, vx, vw) {
+  // viewport: vx..vx+vw
+  ctx.save();
+  ctx.beginPath(); ctx.rect(vx, 0, vw, H); ctx.clip();
+  const cx = vx + vw/2;
+  const horizon = H * 0.30;
+  const hue = hueBase + pi*14;
+
+  const persp = (z) => z / (z + 0.5*(1-z));                 // z: 1 = horizon, 0 = player
+  const yAt = (z) => lerp(H*0.94, horizon, persp(z));
+  const scAt = (z) => lerp(1, 0.10, persp(z));
+  const AHEAD = 55;
+  const curve = (z) => (pathX(R.dist + z*AHEAD) - pathX(R.dist)) * vw*0.10 * scAt(z)*2.2;
+  // TUBE geometry: you're inside a winding cylinder of light
+  const tubeR = (z) => lerp(Math.min(vw, H) * 0.62, 8*S, persp(z));
+  const axisX = (z) => cx + curve(z);
+  const axisY = (z) => lerp(H*0.54, horizon, persp(z));
+  const vanishX = axisX(1), vanishY = axisY(1);
+
+  // near-black void, faintly tinted by the current movement
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#020105');
+  sky.addColorStop(0.55, `hsl(${hue}, 55%, ${6 + R.hitFlash*9}%)`);
+  sky.addColorStop(1, `hsl(${hue}, 60%, 11%)`);
+  ctx.fillStyle = sky;
+  ctx.fillRect(vx, 0, vw, H);
+
+  ctx.globalCompositeOperation = 'lighter';
+
+  // soft out-of-focus bokeh discs drifting in the dark
+  for (let i = 0; i < 6; i++) {
+    const bx = vx + ((i*263 + 40) % 100)/100 * vw;
+    const by = ((i*173 + tick*0.05 + i*31) % 100)/100 * H;
+    ctx.fillStyle = `hsla(${hue + (i%2)*30 - 15}, 90%, 70%, 0.05)`;
+    ctx.beginPath(); ctx.arc(bx, by, (26 + (i%3)*22)*S, 0, Math.PI*2); ctx.fill();
+  }
+
+  // dust / speed-streaks radiating from the vanishing point
+  if (R.dust) {
+    for (const p of R.dust) {
+      const rad = p.z * p.z * Math.max(vw, H) * 0.75;
+      const dx2 = Math.cos(p.a), dy2 = Math.sin(p.a);
+      const x1 = vanishX + dx2 * rad, y1 = vanishY + dy2 * rad;
+      if (x1 < vx - 40 || x1 > vx + vw + 40 || y1 < -40 || y1 > H + 40) continue;
+      const streak = clamp((R.speed - 13) * 0.09, 0, 1) * p.z * 46*S;
+      ctx.strokeStyle = `hsla(${hue - 20}, 100%, 88%, ${0.45 * p.z})`;
+      ctx.lineWidth = (1 + p.z*1.6)*S;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x1 + dx2 * (2*S + streak), y1 + dy2 * (2*S + streak));
+      ctx.stroke();
+    }
+  }
+
+  // THE TUBE: glowing rings sweeping to the vanish point + lines along the walls
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const z of [0.02, 0.08, 0.16, 0.26, 0.38, 0.52, 0.68, 0.86, 1.0]) {
+    ctx.strokeStyle = `hsla(${hue}, 90%, 80%, ${0.05 + persp(z)*0.18})`;
+    ctx.lineWidth = Math.max(1, 2.6*S*(1 - persp(z)*0.7));
+    ctx.beginPath();
+    ctx.arc(axisX(z), axisY(z), tubeR(z), 0, Math.PI*2);
+    ctx.stroke();
+  }
+  // longitudinal wall lines converging down the tunnel
+  for (let k = 0; k < 14; k++) {
+    const phi = (k/14) * Math.PI*2;
+    ctx.strokeStyle = `hsla(${hue}, 90%, 82%, 0.10)`;
+    ctx.lineWidth = 1.4*S;
+    ctx.beginPath();
+    for (let i = 0; i <= 12; i++) {
+      const z = i/12;
+      const x = axisX(z) + Math.sin(phi)*tubeR(z);
+      const y = axisY(z) + Math.cos(phi)*tubeR(z);
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  // bright travel rings flowing toward you
+  for (let i = 0; i < 5; i++) {
+    const fz = 1 - ((R.dist*0.06 + i/5) % 1);
+    ctx.strokeStyle = `hsla(${hue}, 95%, 88%, ${0.15*(1 - fz)})`;
+    ctx.lineWidth = 2*S + (1 - fz)*3*S;
+    ctx.beginPath();
+    ctx.arc(axisX(fz), axisY(fz), tubeR(fz), 0, Math.PI*2);
+    ctx.stroke();
+  }
+  // distant glow where the ribbon disappears
+  const sun = ctx.createRadialGradient(vanishX, vanishY, 2, vanishX, vanishY, vw*0.20);
+  sun.addColorStop(0, `hsla(${hue - 10}, 100%, 88%, 0.65)`);
+  sun.addColorStop(1, 'hsla(0, 0%, 100%, 0)');
+  ctx.fillStyle = sun;
+  ctx.fillRect(vx, 0, vw, H*0.6);
+
+  // course items back-to-front
+  const items = [...R.live].sort((a, b) => b.d - a.d);
+  for (const it of items) {
+    const rel = it.d - R.dist;
+    if (rel < 0 || rel > AHEAD) continue;
+    const z = rel / AHEAD;
+    const sc = scAt(z);
+    const rT = tubeR(z), axX = axisX(z), axY = axisY(z);
+    if (it.kind === 'gem') {
+      if (it.got) continue;
+      // gems sit ON the tube wall at their angle — floor, walls, or ceiling
+      const phi = it.off * Math.PI;
+      const x = axX + Math.sin(phi) * rT * 0.94;
+      const y = axY + Math.cos(phi) * rT * 0.94;
+      const r = 26*S*sc*3 + 4*S;
+      const tw = 1 + Math.sin(simTime*6 + it.d)*0.12;
+      const gg = ctx.createRadialGradient(x, y, 1, x, y, r*1.8);
+      gg.addColorStop(0, 'hsla(140, 100%, 88%, 0.95)');
+      gg.addColorStop(0.4, 'hsla(140, 95%, 65%, 0.5)');
+      gg.addColorStop(1, 'hsla(140, 95%, 60%, 0)');
+      ctx.fillStyle = gg;
+      ctx.beginPath(); ctx.arc(x, y, r*1.8, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = `hsla(140, 90%, ${70 + 15*tw}%, 0.95)`;
+      ctx.save(); ctx.translate(x, y); ctx.rotate(simTime*1.5); ctx.scale(tw, tw);
+      ctx.beginPath();
+      ctx.moveTo(0, -r*0.62); ctx.lineTo(r*0.45, 0); ctx.lineTo(0, r*0.62); ctx.lineTo(-r*0.45, 0);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 2*S*Math.max(sc*2, 0.4); ctx.stroke();
+      ctx.restore();
+    } else {
+      // a clean FAN of tall glowing pillars, sharing one base — smooth, not chaotic
+      let rs = it.rseed;
+      const rrnd = () => { rs = (rs * 1103515245 + 12345) >>> 0; return rs / 4294967296; };
+      const clusterW = it.w * half(z) * 2.2;
+      const baseY = y - 16*S*sc*3;
+      const n = it.rods;
+      const baseAng = -Math.PI/2 + (rrnd() - 0.5) * 0.45;   // near-vertical fan, gently tilted
+      const spread = 0.15 + rrnd() * 0.10;
+      ctx.globalAlpha = it.hit ? 0.35 : 0.9;
+      for (let k = 0; k < n; k++) {
+        const ang = baseAng + (k - (n-1)/2) * spread + (rrnd() - 0.5) * 0.04;
+        const len = clusterW * (1.7 + rrnd() * 0.5);
+        const wRod = Math.max(5*S, 22*S*sc*3);   // thick glowing tubes
+        // spread the fan across the SAME width the hitbox uses
+        const px2 = x + ((n > 1 ? k/(n-1) - 0.5 : 0) * 2) * it.w * 0.72 * unit(z);
+        ctx.save();
+        ctx.translate(px2, baseY);
+        ctx.rotate(ang);
+        const rg = ctx.createLinearGradient(0, -wRod, 0, wRod);
+        rg.addColorStop(0, `hsla(${hue-35}, 100%, 94%, 0.08)`);
+        rg.addColorStop(0.5, `hsla(${hue-35}, 100%, 97%, 0.65)`);
+        rg.addColorStop(1, `hsla(${hue-35}, 100%, 94%, 0.08)`);
+        ctx.fillStyle = rg;
+        ctx.beginPath(); ctx.roundRect(0, -wRod/2, len, wRod, wRod/2); ctx.fill();
+        // soft bright cap at the base end
+        ctx.fillStyle = `hsla(${hue-35}, 100%, 98%, 0.85)`;
+        ctx.beginPath(); ctx.arc(wRod*0.5, 0, wRod*0.58, 0, Math.PI*2); ctx.fill();
+        ctx.restore();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // player orb: the brightest thing on screen, with a comet tail
+  const [pr, pg, pb] = PCOL[pi];
+  const col = (a) => mode === 2 ? `rgba(${pr},${pg},${pb},${a})` : `hsla(${hue - 8}, 100%, 74%, ${a})`;
+  const ox2 = cx + (R.x - camOff) * unit(0);
+  const oy2 = H * 0.82;
+  const orbR = 26*S;
+  // long comet tail sweeping down-track behind the orb
+  const tailX = ox2 - R.x*70*S;
+  const tg = ctx.createLinearGradient(ox2, oy2, tailX, H + 150*S);
+  tg.addColorStop(0, col(0.7));
+  tg.addColorStop(0.4, col(0.28));
+  tg.addColorStop(1, col(0));
+  ctx.fillStyle = tg;
+  ctx.beginPath();
+  ctx.moveTo(ox2 - orbR*0.9, oy2);
+  ctx.quadraticCurveTo(ox2, oy2 + orbR, ox2 + orbR*0.9, oy2);
+  ctx.lineTo(tailX + orbR*2.2, H + 150*S);
+  ctx.lineTo(tailX - orbR*2.2, H + 150*S);
+  ctx.closePath(); ctx.fill();
+  // bloom halo — layered, wide, soft
+  for (const [rr, aa] of [[orbR*4.4, 0.14], [orbR*2.6, 0.3], [orbR*1.5, 0.6]]) {
+    const og = ctx.createRadialGradient(ox2, oy2, 1, ox2, oy2, rr);
+    og.addColorStop(0, col(aa));
+    og.addColorStop(1, col(0));
+    ctx.fillStyle = og;
+    ctx.beginPath(); ctx.arc(ox2, oy2, rr, 0, Math.PI*2); ctx.fill();
+  }
+  // white-hot core with a breathing shimmer
+  const breathe = 1 + Math.sin(simTime*2.2)*0.05;
+  ctx.fillStyle = 'rgba(255,255,255,0.95)';
+  ctx.beginPath(); ctx.arc(ox2, oy2, orbR*0.6*breathe, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(ox2, oy2, orbR*0.34*breathe, 0, Math.PI*2); ctx.fill();
+  // gem sparks burst around the orb
+  for (const p of R.sparks) {
+    ctx.fillStyle = `hsla(140, 100%, 85%, ${Math.max(0, p.life)})`;
+    ctx.beginPath(); ctx.arc(ox2 + p.x, oy2 + p.y, 3*S*p.life, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  // hit flash
+  if (R.hitFlash > 0) {
+    ctx.fillStyle = `rgba(255, 80, 80, ${R.hitFlash*0.22})`;
+    ctx.fillRect(vx, 0, vw, H);
+  }
+
+  // per-runner HUD — scores live at the OUTER corners so the center timer stays clear
+  const outerRight = mode === 1 || pi === 1;
+  const hx2 = outerRight ? vx + vw - 22*S : vx + 22*S;
+  ctx.textAlign = outerRight ? 'right' : 'left';
+  ctx.fillStyle = 'rgba(255,255,255,0.95)';
+  ctx.font = `bold ${Math.round(34*S)}px sans-serif`;
+  ctx.fillText(Math.round(R.score).toLocaleString(), hx2, 46*S);
+  ctx.font = `600 ${Math.round(14*S)}px sans-serif`;
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.fillText('SCORE' + (mode === 1 && best ? ' · BEST ' + best.toLocaleString() : ''), hx2, 66*S);
+  if (mode === 2) {
+    ctx.fillStyle = `rgb(${pr},${pg},${pb})`;
+    ctx.font = `bold ${Math.round(20*S)}px sans-serif`;
+    ctx.fillText(R.name, hx2, 92*S);
+  }
+  if (R.streak >= 2) {
+    ctx.fillStyle = '#aef7c9'; ctx.font = `bold ${Math.round(19*S)}px sans-serif`;
+    ctx.fillText('💎 x' + R.streak, hx2, mode === 2 ? 116*S : 92*S);
+  }
+  ctx.textAlign = 'left';
+  // floating feedback texts
+  ctx.textAlign = 'center';
+  R.texts.forEach((t, i) => {
+    ctx.globalAlpha = clamp(t.t, 0, 1);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `bold ${Math.round(26*S)}px sans-serif`;
+    ctx.fillText(t.str, cx, H*0.62 - i*30*S - (1-t.t)*20*S);
+    ctx.globalAlpha = 1;
+  });
+  ctx.textAlign = 'left';
+  ctx.restore();
+}
+
+function drawPip() {
+  if (video.readyState < 2) return;
+  // 2P: bottom-center, between the two orbs; 1P: bottom-left corner
+  const pw = 170, ph = 127, px = mode === 2 ? W/2 - pw/2 : 20, py = H - ph - 20;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 2;
+  ctx.strokeRect(px-2, py-2, pw+4, ph+4);
+  ctx.beginPath(); ctx.rect(px, py, pw, ph); ctx.clip();
+  ctx.translate(px+pw, py); ctx.scale(-1, 1);
+  ctx.drawImage(video, 0, 0, pw, ph);
+  ctx.restore();
+}
+
+function render() {
+  if (mode === 2 && runners.length === 2) {
+    drawRunner(runners[0], 0, 0, W/2);
+    drawRunner(runners[1], 1, W/2, W/2);
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillRect(W/2 - 2, 0, 4, H);
+  } else if (runners.length) {
+    drawRunner(runners[0], 0, 0, W);
+  } else {
+    ctx.fillStyle = '#062b33'; ctx.fillRect(0, 0, W, H);
+  }
+
+  // timer bar
+  if (state === 'play' || state === 'countdown') {
+    const frac = clamp(timeLeft / ROUND, 0, 1);
+    const bw = W*0.24, bx = W/2 - bw/2;
+    ctx.fillStyle = 'rgba(0,20,26,0.5)';
+    ctx.beginPath(); ctx.roundRect(bx - 12*S, 14*S, bw + 24*S, 44*S, 12*S); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    ctx.beginPath(); ctx.roundRect(bx, 22*S, bw, 9*S, 5*S); ctx.fill();
+    ctx.fillStyle = timeLeft < 10 ? '#ff7d7d' : '#7dfce8';
+    ctx.beginPath(); ctx.roundRect(bx, 22*S, bw*frac, 9*S, 5*S); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.round(19*S)}px sans-serif`; ctx.textAlign = 'center';
+    ctx.fillText(Math.ceil(timeLeft) + 's', W/2, 50*S);
+    ctx.textAlign = 'left';
+  }
+
+  if (state === 'countdown') {
+    const n = Math.ceil(Math.max(0, cdT - 0.6));
+    ctx.fillStyle = 'rgba(0, 12, 16, 0.4)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${Math.round(160*S)}px sans-serif`;
+    ctx.fillText(n > 0 ? n : 'GO!', W/2, H/2 + 55*S);
+    ctx.font = `600 ${Math.round(24*S)}px sans-serif`;
+    ctx.fillText(mode === 2 ? 'P1 left half · P2 right half — step side to side to steer!' : 'Step side to side to steer!', W/2, H/2 + 110*S);
+    ctx.textAlign = 'left';
+  }
+
+  if (state === 'results') {
+    ctx.fillStyle = 'rgba(2, 14, 18, 0.72)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#7dfce8'; ctx.font = `bold ${Math.round(56*S)}px sans-serif`;
+    ctx.fillText('✨ RUN COMPLETE', W/2, H*0.17);
+    ctx.font = `bold ${Math.round(36*S)}px sans-serif`;
+    runners.forEach((R, i) => {
+      const [r, g, b] = PCOL[i];
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillText(`${R.name}: ${Math.round(R.score).toLocaleString()}  ·  💎 ${R.gems}`, W/2, H*0.27 + i*50*S);
+    });
+    if (mode === 2) {
+      const win = runners[0].score === runners[1].score ? -1 : runners[0].score > runners[1].score ? 0 : 1;
+      ctx.fillStyle = win === -1 ? '#fff' : `rgb(${PCOL[win].join(',')})`;
+      ctx.font = `bold ${Math.round(46*S)}px sans-serif`;
+      ctx.fillText(win === -1 ? "IT'S A TIE!" : `PLAYER ${win+1} WINS! 🏆`, W/2, H*0.45);
+    } else {
+      ctx.fillStyle = newBest ? '#ffd23d' : 'rgba(255,255,255,0.75)';
+      ctx.font = `600 ${Math.round(24*S)}px sans-serif`;
+      ctx.fillText(newBest ? '🌟 NEW BEST! 🌟' : 'BEST: ' + best.toLocaleString(), W/2, H*0.44);
+    }
+    const circle = (cx2, cy2, r, hold, label, col) => {
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.beginPath(); ctx.arc(cx2, cy2, r, 0, Math.PI*2); ctx.fill();
+      ctx.strokeStyle = col; ctx.lineWidth = 8*S;
+      ctx.beginPath(); ctx.arc(cx2, cy2, r, -Math.PI/2, -Math.PI/2 + Math.PI*2*clamp(hold/1.2, 0, 1)); ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.round(r*0.3)}px sans-serif`;
+      ctx.fillText(label, cx2, cy2 + r*0.08);
+    };
+    circle(W/2, H*0.64, 74*S, holdReplay, '▶ PLAY AGAIN', '#8ee05f');
+    circle(W/2, H*0.84, 54*S, holdMode, mode === 1 ? '👥 2P' : '👤 1P', '#59b7ff');
+    ctx.font = `${Math.round(15*S)}px sans-serif`; ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText('hold your hand on a circle', W/2, H*0.945);
+    ctx.textAlign = 'left';
+    if (handCursor) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 3*S;
+      ctx.beginPath(); ctx.arc(handCursor.x, handCursor.y, 16*S, 0, Math.PI*2); ctx.stroke();
+    }
+  }
+
+  drawPip();
+  ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.font = `${Math.round(14*S)}px sans-serif`;
+  ctx.fillText(posesCount ? (mode === 2 ? `🕴 tracking ${posesCount}/2` : '🕴 tracking you') : '🕴 step back so the camera can see you', 20, H - 8*S);
+}
+
+// ================= boot =================
+async function main() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    menuErr.textContent = 'Camera API unavailable — open http://localhost:8744/lumen.html (not file://).';
+    return;
+  }
+  const b1 = document.getElementById('btn1p'), b2 = document.getElementById('btn2p');
+  b1.disabled = b2.disabled = true; b1.textContent = '⏳ LOADING…';
+  const vision = await FilesetResolver.forVisionTasks(
+    "/vendor");
+  const opts = {
+    baseOptions: {
+      modelAssetPath: "apple-vision:pose",
+      delegate: "GPU" },
+    runningMode: "VIDEO", numPoses: 2 };
+  let landmarker;
+  try { landmarker = await PoseLandmarker.createFromOptions(vision, opts); }
+  catch { opts.baseOptions.delegate = "CPU"; landmarker = await PoseLandmarker.createFromOptions(vision, opts); }
+  b1.disabled = b2.disabled = false; b1.textContent = '👤 1 PLAYER';
+
+  const begin = async (m) => {
+    initAudio(); startPad();
+    mode = m;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 960, height: 540 } });
+      video.srcObject = stream;
+      await new Promise(r => { video.onloadedmetadata = r; });
+      await video.play();
+    } catch (e) {
+      menuErr.textContent = e.name === 'NotAllowedError'
+        ? 'Camera denied — allow camera access for localhost, then reload.'
+        : 'Camera failed: ' + (e.message || e);
+      return;
+    }
+    menu.hidden = true;
+    newGame();
+
+    let lastVideoTime = -1, lastTs = performance.now();
+    function loop() {
+      const ts = performance.now();
+      const dt = Math.min(0.05, (ts - lastTs)/1000);
+      lastTs = ts;
+      if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        try {
+          const lms = landmarker.detectForVideo(video, ts).landmarks || [];
+          readPoses(lms);
+          readHandCursor(lms);
+        } catch {}
+      }
+      update(dt);
+      render();
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  };
+  b1.onclick = () => begin(1);
+  b2.onclick = () => begin(2);
+}
+
+// debug hook — same code paths, synchronous stepping
+window.__lum = {
+  state: () => state, mode: () => mode,
+  get runners(){ return runners; },
+  setX(i, x) { if (runners[i]) runners[i].inputX = clamp(x, -1.2, 1.2); },
+  cursor(x, y) { handCursor = x === null ? null : { x, y }; },
+  setTime(t) { timeLeft = t; },
+  step(n = 1) { for (let i = 0; i < n; i++) update(1/60); render(); },
+};
+
+main().catch(err => { menuErr.textContent = 'Setup failed: ' + (err.message || err); console.error(err); });
+</script>
+</body>
+</html>

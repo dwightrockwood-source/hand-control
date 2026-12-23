@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Hand Orbs</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #05050a;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  #canvas { position: absolute; top: 0; left: 0; }
+  #video { display: none; }
+  #webcamPreview {
+    position: absolute; bottom: 16px; right: 16px;
+    width: 220px; height: 165px;
+    border-radius: 12px; border: 2px solid rgba(255,255,255,0.2);
+    box-shadow: 0 4px 24px rgba(0,0,0,0.6);
+    transform: scaleX(-1);
+    background: #000;
+  }
+  #status {
+    position: absolute; top: 16px; left: 16px;
+    color: #eee; font-size: 14px;
+    background: rgba(0,0,0,0.45); padding: 8px 14px; border-radius: 8px;
+    backdrop-filter: blur(4px);
+  }
+  #hint {
+    position: absolute; bottom: 16px; left: 16px;
+    color: #999; font-size: 13px; max-width: 340px; line-height: 1.4;
+  }
+  #macControlLabel {
+    position: absolute; top: 58px; left: 16px;
+    color: #ccc; font-size: 13px;
+    background: rgba(0,0,0,0.45); padding: 6px 12px; border-radius: 8px;
+    backdrop-filter: blur(4px);
+    cursor: pointer; user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<video id="video" autoplay playsinline muted></video>
+<canvas id="webcamPreview" width="220" height="165"></canvas>
+<div id="status">Starting…</div>
+<label id="macControlLabel"><input type="checkbox" id="macControl"> 🖥️ Swipe right minimizes / left restores the front window</label>
+<div id="hint">Move your hand in front of the camera to push the orbs around. Pinch your thumb and index finger together to grab and fling them. Swipe fast sideways to minimize the front window.</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "/vendor/handtrack.js";
+
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const video = document.getElementById('video');
+const pipCanvas = document.getElementById('webcamPreview');
+const pipCtx = pipCanvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+const COLORS = ['#ff6b6b', '#feca57', '#1dd1a1', '#54a0ff', '#ff9ff3', '#5f27cd', '#00d2d3'];
+const orbs = Array.from({ length: 26 }, () => ({
+  x: Math.random() * window.innerWidth,
+  y: Math.random() * window.innerHeight,
+  vx: (Math.random() - 0.5) * 2,
+  vy: (Math.random() - 0.5) * 2,
+  r: 14 + Math.random() * 18,
+  color: COLORS[Math.floor(Math.random() * COLORS.length)],
+}));
+
+let hand = null; // { x, y, pinch }
+
+// ---- Mac control: swipe → minimize front window ----
+const macControlEl = document.getElementById('macControl');
+let swipeTrail = [];        // recent fingertip positions, normalized coords
+let swipeCooldownUntil = 0; // one swipe = one action
+let flashUntil = 0;         // keep gesture feedback visible over tracking status
+
+function setStatus(text) {
+  if (performance.now() > flashUntil) statusEl.textContent = text;
+}
+function flashStatus(text, ms = 2000) {
+  statusEl.textContent = text;
+  flashUntil = performance.now() + ms;
+}
+
+async function sendSwipe(direction) {
+  flashStatus(direction === 'right' ? '👉 Swipe right — minimizing front window…' : '👈 Swipe left — bringing back last minimized window…');
+  try {
+    const res = await fetch('/gesture', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: direction === 'right' ? 'minimize' : 'restore' }),
+    });
+    const data = await res.json();
+    if (!data.ok) flashStatus('⚠️ ' + data.error, 6000);
+  } catch {
+    flashStatus('⚠️ Hand Control app not reachable — start it from the menu bar, then reload.', 6000);
+  }
+}
+
+function step() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  for (const o of orbs) {
+    o.x += o.vx;
+    o.y += o.vy;
+    o.vx *= 0.99;
+    o.vy *= 0.99;
+
+    if (o.x < o.r) { o.x = o.r; o.vx *= -0.7; }
+    if (o.x > canvas.width - o.r) { o.x = canvas.width - o.r; o.vx *= -0.7; }
+    if (o.y < o.r) { o.y = o.r; o.vy *= -0.7; }
+    if (o.y > canvas.height - o.r) { o.y = canvas.height - o.r; o.vy *= -0.7; }
+
+    if (hand) {
+      const dx = o.x - hand.x;
+      const dy = o.y - hand.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const influenceRadius = hand.pinch ? 260 : 160;
+      if (dist < influenceRadius) {
+        const strength = hand.pinch
+          ? -0.9 * (1 - dist / influenceRadius)  // pinch: pull in
+          : 1.4 * (1 - dist / influenceRadius);  // open hand: push away
+        o.vx += (dx / dist) * strength;
+        o.vy += (dy / dist) * strength;
+      }
+    }
+
+    const glow = ctx.createRadialGradient(o.x, o.y, 0, o.x, o.y, o.r * 2.2);
+    glow.addColorStop(0, o.color);
+    glow.addColorStop(1, 'transparent');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r * 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = o.color;
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  if (hand) {
+    ctx.strokeStyle = hand.pinch ? '#ffffff' : 'rgba(255,255,255,0.4)';
+    ctx.lineWidth = hand.pinch ? 3 : 1.5;
+    ctx.beginPath();
+    ctx.arc(hand.x, hand.y, hand.pinch ? 14 : 22, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+// Orbs animate from page load, independent of camera/model state.
+function renderLoop() {
+  step();
+  requestAnimationFrame(renderLoop);
+}
+requestAnimationFrame(renderLoop);
+
+async function createHandLandmarker() {
+  const vision = await FilesetResolver.forVisionTasks(
+    "/vendor"
+  );
+  const options = {
+    baseOptions: {
+      modelAssetPath: "apple-vision:hand",
+      delegate: "GPU",
+    },
+    runningMode: "VIDEO",
+    numHands: 1,
+  };
+  try {
+    return await HandLandmarker.createFromOptions(vision, options);
+  } catch (e) {
+    // Some browsers/GPUs don't support the WebGL delegate — fall back to CPU.
+    options.baseOptions.delegate = "CPU";
+    return await HandLandmarker.createFromOptions(vision, options);
+  }
+}
+
+async function main() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    statusEl.textContent =
+      'Camera API unavailable — this page needs a secure context. ' +
+      'Start the Hand Control menu bar app and open ' +
+      'exactly http://localhost:8744/ (not file://, not an IP address).';
+    return;
+  }
+
+  statusEl.textContent = 'Loading hand-tracking model…';
+  const handLandmarker = await createHandLandmarker();
+
+  statusEl.textContent = 'Requesting camera access…';
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+  video.srcObject = stream;
+  await new Promise((resolve) => { video.onloadedmetadata = resolve; });
+  await video.play();
+
+  statusEl.textContent = 'Show your hand to the camera ✋';
+  requestAnimationFrame(loop);
+
+  function loop(timestamp) {
+    if (video.readyState >= 2) {
+      const result = handLandmarker.detectForVideo(video, timestamp);
+
+      pipCtx.clearRect(0, 0, pipCanvas.width, pipCanvas.height);
+      pipCtx.drawImage(video, 0, 0, pipCanvas.width, pipCanvas.height);
+
+      if (result.landmarks && result.landmarks.length > 0) {
+        const lm = result.landmarks[0];
+
+        pipCtx.fillStyle = '#00ffea';
+        for (const p of lm) {
+          pipCtx.beginPath();
+          pipCtx.arc(p.x * pipCanvas.width, p.y * pipCanvas.height, 3, 0, Math.PI * 2);
+          pipCtx.fill();
+        }
+
+        const indexTip = lm[8];
+        const thumbTip = lm[4];
+
+        // Mirror x — the camera feed is a selfie view.
+        const x = (1 - indexTip.x) * canvas.width;
+        const y = indexTip.y * canvas.height;
+
+        // Normalized (resolution-independent) pinch distance.
+        const pinchDist = Math.hypot(indexTip.x - thumbTip.x, indexTip.y - thumbTip.y);
+
+        hand = { x, y, pinch: pinchDist < 0.06 };
+        setStatus(hand.pinch ? '🤏 Pinching — pulling orbs in' : '✋ Tracking hand');
+
+        // Swipe: fast, mostly-horizontal fingertip travel within ~a third of a second.
+        swipeTrail.push({ t: timestamp, x: 1 - indexTip.x, y: indexTip.y });
+        while (swipeTrail.length > 1 && timestamp - swipeTrail[0].t > 350) swipeTrail.shift();
+        const start = swipeTrail[0];
+        const dx = (1 - indexTip.x) - start.x;
+        const dy = indexTip.y - start.y;
+        if (macControlEl.checked && !hand.pinch && timestamp > swipeCooldownUntil &&
+            swipeTrail.length >= 4 && Math.abs(dx) > 0.4 && Math.abs(dx) > 2 * Math.abs(dy)) {
+          swipeCooldownUntil = timestamp + 2000;
+          swipeTrail = [];
+          sendSwipe(dx < 0 ? 'left' : 'right');
+        }
+      } else {
+        hand = null;
+        swipeTrail = [];
+        setStatus('✋ Show your hand to the camera');
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+}
+
+main().catch((err) => {
+  if (err.name === 'NotAllowedError') {
+    statusEl.textContent = 'Camera permission denied — allow camera access for localhost in your browser, then reload.';
+  } else if (err.name === 'NotFoundError') {
+    statusEl.textContent = 'No camera found on this device.';
+  } else {
+    statusEl.textContent = 'Error: ' + (err.message || err);
+  }
+  console.error(err);
+});
+</script>
+</body>
+</html>

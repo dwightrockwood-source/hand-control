@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Hand Control</string>
+  <key>CFBundleDisplayName</key><string>Hand Control</string>
+  <key>CFBundleIdentifier</key><string>com.codie.handcontrol</string>
+  <key>CFBundleExecutable</key><string>HandControl</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>2.1</string>
+  <key>CFBundleVersion</key><string>3</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSCameraUsageDescription</key><string>Hand Control watches for your hand gestures. Video is analysed on this Mac with Apple Vision and never leaves it.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Hand Control uses System Events to minimize, restore and close windows when you gesture.</string>
+</dict>
+</plist>
